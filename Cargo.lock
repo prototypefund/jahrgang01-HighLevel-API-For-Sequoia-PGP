@@ -402,8 +402,7 @@ dependencies = [
 [[package]]
 name = "buffered-reader"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db26bf1f092fd5e05b5ab3be2f290915aeb6f3f20c4e9f86ce0f07f336c2412f"
+source = "git+https://gitlab.com/sequoia-pgp/sequoia?branch=justus/pqc#1e4947fde04ad24e6dc97164093a2c978c1d9540"
 dependencies = [
  "bzip2",
  "flate2",
@@ -501,6 +500,15 @@ name = "cast5"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b07d673db1ccf000e90f54b819db9e75a8348d6eb056e9b8ab53231b7a9911"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
+name = "cbc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
 dependencies = [
  "cipher",
 ]
@@ -2255,7 +2263,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc2f4eb4bc735547cfed7c0a4922cbd04a4655978c09b54f1f7b228750664c34"
 dependencies = [
  "cfg-if",
- "windows-targets 0.48.5",
+ "windows-targets 0.52.6",
 ]
 
 [[package]]
@@ -2660,8 +2668,7 @@ dependencies = [
 [[package]]
 name = "openssl"
 version = "0.10.72"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fedfea7d58a1f73118430a55da6a286e7b044961736ce96a16a17068ea25e5da"
+source = "git+https://github.com/teythoon/rust-openssl?branch=justus/pqc#4ada1c1d7c264e052e7bb71ecddbd196a5c2a0c7"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -2675,8 +2682,7 @@ dependencies = [
 [[package]]
 name = "openssl-macros"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+source = "git+https://github.com/teythoon/rust-openssl?branch=justus/pqc#4ada1c1d7c264e052e7bb71ecddbd196a5c2a0c7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2691,9 +2697,8 @@ checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.107"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8288979acd84749c744a9014b4382d42b8f7b2592847b5afb2ed29e5d16ede07"
+version = "0.9.108"
+source = "git+https://github.com/teythoon/rust-openssl?branch=justus/pqc#4ada1c1d7c264e052e7bb71ecddbd196a5c2a0c7"
 dependencies = [
  "cc",
  "libc",
@@ -3723,8 +3728,7 @@ dependencies = [
 [[package]]
 name = "sequoia-openpgp"
 version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "015e5fc3d023418b9db98ca9a7f3e90b305872eeafe5ca45c5c32b5eb335c1e8"
+source = "git+https://gitlab.com/sequoia-pgp/sequoia?branch=justus/pqc#1e4947fde04ad24e6dc97164093a2c978c1d9540"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3738,6 +3742,7 @@ dependencies = [
  "bzip2",
  "camellia",
  "cast5",
+ "cbc",
  "cfb-mode",
  "chrono",
  "cipher",
@@ -3789,11 +3794,12 @@ dependencies = [
 [[package]]
 name = "sequoia-policy-config"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e016b708d64857b6a97e1a331d9471b73e30ed450d247628e1a0ce236b1e597"
+source = "git+https://gitlab.com/sequoia-pgp/sequoia-policy-config?branch=justus/pqc#114c3f4967a5b735967fdb5742d9d08ee6d5d47d"
 dependencies = [
  "anyhow",
  "chrono",
+ "openssl",
+ "openssl-sys",
  "sequoia-openpgp",
  "serde",
  "thiserror 1.0.69",
@@ -3846,7 +3852,7 @@ dependencies = [
  "termcolor",
  "terminal_size",
  "textwrap",
- "thiserror 1.0.69",
+ "thiserror 2.0.12",
  "tokio",
  "toml_edit",
  "typenum",
