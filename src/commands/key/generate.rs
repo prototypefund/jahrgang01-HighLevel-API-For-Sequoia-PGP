@@ -201,7 +201,7 @@ pub fn generate(
             // on unix stubbornly set permissions of the
             // revocation directory to 0o700, this fixes already existing
             // directories too.
-#[cfg(unix)]
+            #[cfg(unix)]
             std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
 
             (cert, rev) = gen()?;
@@ -237,7 +237,7 @@ pub fn generate(
         Packet::Signature(rev).serialize(&mut w)?;
         w.finalize()?;
         // on unix set permissions of the revocation file to 0o600
-#[cfg(unix)]
+        #[cfg(unix)]
         if let Some(path) = rev_path.path() {
             std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         }
