@@ -1,3 +1,7 @@
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+
 use chrono::DateTime;
 use chrono::Utc;
 
@@ -193,7 +197,21 @@ pub fn generate(
         if let Some(home) = &sq.home {
             let dir = home.data_dir(sequoia_directories::Component::Other(
                 "revocation-certificates".into()));
-            std::fs::create_dir_all(&dir)
+
+            #[cfg(unix)]
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| {
+                    format!("While creating {}", dir.display())
+                })?;
+
+            // dont' try to set permissions if not(unix)
+            #[cfg(not(unix))]
+            DirBuilder::new()
+                .recursive(true)
+                .create(&dir)
                 .with_context(|| {
                     format!("While creating {}", dir.display())
                 })?;
