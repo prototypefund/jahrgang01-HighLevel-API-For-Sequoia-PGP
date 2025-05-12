@@ -115,7 +115,7 @@ Configuration file: {}
             let p = home.config_dir(sequoia_directories::Component::Sq);
             let p = p.join("config.toml");
             let p = p.display().to_string();
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home::home_dir() {
                 let home = home.display().to_string();
                 if let Some(rest) = p.strip_prefix(&home) {
                     return format!(" (default location: $HOME{})",
@@ -130,7 +130,7 @@ Configuration file: {}
             let p = home.config_dir(sequoia_directories::Component::Sq);
             let p = p.join("config.toml");
             let p = p.display().to_string();
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home::home_dir() {
                 let home = home.display().to_string();
                 if let Some(rest) = p.strip_prefix(&home) {
                     return format!("$HOME{}", rest);

@@ -124,7 +124,7 @@ impl clap::builder::TypedValueParser for StateDirectoryValueParser {
 /// doesn't either.
 fn expand_tilde(p: PathBuf) -> clap::error::Result<PathBuf> {
     if p.components().next().map(|c| c.as_os_str() == "~").unwrap_or(false) {
-        Ok(dirs::home_dir().ok_or_else(
+        Ok(home::home_dir().ok_or_else(
             || {
                 use clap::error;
 
