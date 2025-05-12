@@ -31,7 +31,9 @@ maintenance = { status = "actively-developed" }
 [dependencies]
 aho-corasick = "1"
 buffered-reader = { version = "1.4", default-features = false, features = ["compression"] }
-dirs = "5"
+# note: switch to std::env::home_dir() when the MSRV is at least Rust 1.85
+# note: home 0.5.11 has an MSRV of 1.81; therefore, we lock home to 0.5.10 in Cargo.lock
+home = "0.5.9"
 filetime = "0.2"
 fs_extra = "1"
 sequoia-directories = "0.1"
@@ -78,7 +80,7 @@ clap = { version = "4", features = ["derive", "env", "string", "wrap_help"] }
 clap_complete = "4"
 clap_lex = { version = "0.7", default-features = false }
 chrono = "0.4.38"
-dirs = "5"
+home = "0.5.9"
 roff = "0.2.1"
 serde = { version = "1.0.137", features = ["derive"] }
 sequoia-directories = "0.1"

@@ -330,7 +330,7 @@ not use a home directory.",
             sequoia_directories::Home::default_location()
                 .map(|p| {
                     let p = p.display().to_string();
-                    if let Some(home) = dirs::home_dir() {
+                    if let Some(home) = home::home_dir() {
                         let home = home.display().to_string();
                         if let Some(rest) = p.strip_prefix(&home) {
                             return format!("$HOME{}", rest);
@@ -367,7 +367,7 @@ not use a key store.",
                 .map(|home| {
                     let p = home.data_dir(sequoia_directories::Component::Keystore);
                     let p = p.display().to_string();
-                    if let Some(home) = dirs::home_dir() {
+                    if let Some(home) = home::home_dir() {
                         let home = home.display().to_string();
                         if let Some(rest) = p.strip_prefix(&home) {
                             return format!("$HOME{}", rest);
@@ -401,7 +401,7 @@ not use a cert store.",
                 .map(|home| {
                     let p = home.data_dir(sequoia_directories::Component::CertD);
                     let p = p.display().to_string();
-                    if let Some(home) = dirs::home_dir() {
+                    if let Some(home) = home::home_dir() {
                         let home = home.display().to_string();
                         if let Some(rest) = p.strip_prefix(&home) {
                             return format!("$HOME{}", rest);

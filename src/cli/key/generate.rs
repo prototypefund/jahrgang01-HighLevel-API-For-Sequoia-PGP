@@ -268,7 +268,7 @@ If `--output` is `-`, then this option must not also be `-`.",
                 let p = home.data_dir(sequoia_directories::Component::Other(
                     "revocation-certificates".into()));
                 let p = p.display().to_string();
-                if let Some(home) = dirs::home_dir() {
+                if let Some(home) = home::home_dir() {
                     let home = home.display().to_string();
                     if let Some(rest) = p.strip_prefix(&home) {
                         return format!("$HOME{}", rest);

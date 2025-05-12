@@ -36,7 +36,7 @@ const TRACE: bool = false;
 pub fn gnupghome() -> Result<PathBuf> {
     platform! {
         unix => {
-            Ok(dirs::home_dir()
+            Ok(home::home_dir()
                .ok_or(anyhow::anyhow!("unsupported platform"))?
                .join(".gnupg"))
         },
