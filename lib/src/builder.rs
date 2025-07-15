@@ -1,5 +1,8 @@
 use std::borrow::Cow;
 use std::path::Path;
+use std::path::PathBuf;
+
+use anyhow::Context;
 
 use crate::Result;
 use crate::Sequoia;
@@ -11,6 +14,19 @@ enum Home {
     Home(Cow<'static, sequoia_directories::Home>),
     /// Operate in stateless mode.
     Stateless,
+}
+
+/// Either the default path, an absolute path, or disabled.
+#[derive(Clone, Debug)]
+pub enum StateDirectory {
+    /// The default path.
+    Default,
+
+    /// An absolute path.
+    Absolute(PathBuf),
+
+    /// Explicitly disable this state.
+    None,
 }
 
 /// A builder to configure a `Sequoia` context.
@@ -32,6 +48,14 @@ enum Home {
 pub struct SequoiaBuilder {
     /// The home directory.
     home: Home,
+
+    /// The location of the certificate store.
+    ///
+    /// Normally this is derived from the home directory, and thus
+    /// does not have to be set explicitly.  When set, this value
+    /// overrides the home directory even if the home directory is
+    /// disabled and we're operating in stateless mode.
+    cert_store_path: StateDirectory,
 }
 
 impl SequoiaBuilder {
@@ -39,10 +63,11 @@ impl SequoiaBuilder {
     pub fn new() -> Self {
         SequoiaBuilder {
             home: Home::Default,
+            cert_store_path: StateDirectory::Default,
         }
     }
 
-    /// Override the home directory.
+    /// Sets the home directory.
     ///
     /// # Examples
     ///
@@ -75,7 +100,7 @@ impl SequoiaBuilder {
         Ok(self)
     }
 
-    /// Override the home directory.
+    /// Sets the home directory.
     pub fn home(&mut self, home: sequoia_directories::Home) -> &mut Self {
         self.home = Home::Home(Cow::Owned(home));
 
@@ -96,8 +121,12 @@ impl SequoiaBuilder {
 
     /// Enables stateless mode.
     ///
-    /// This disables the home directory, which causes the `Sequoia`
-    /// instance to operate in stateless mode.
+    /// This disables the use of a home directory, which causes the
+    /// `Sequoia` instance to operate in stateless mode.
+    ///
+    /// Note: If a certificate store is explicitly set using
+    /// [`SequoiaBuilder::certificate_store_path`], then that
+    /// certificate store will still be used.
     ///
     /// # Examples
     ///
@@ -121,7 +150,34 @@ impl SequoiaBuilder {
         self
     }
 
-    /// Instantiate a new context based on the builder's
+    /// Sets the location of the certificate store.
+    ///
+    /// If the path is not an absolute path, it is eagerly resolved
+    /// using [`std::path::absolute`].
+    ///
+    /// By default, the certificate store in the user's home directory
+    /// is used.  This function overrides that setting even if
+    /// stateless mode has been enabled using
+    /// [`SequoiaBuilder::stateless`].
+    pub fn certificate_store_path<P>(&mut self, path: P)
+        -> Result<&mut Self>
+    where P: AsRef<Path>
+    {
+        let path = std::path::absolute(path.as_ref())?;
+
+        self.cert_store_path = StateDirectory::Absolute(path);
+
+        Ok(self)
+    }
+
+    /// Disables the use of a certificate store.
+    pub fn disable_certificate_store(&mut self) -> &mut Self {
+        self.cert_store_path = StateDirectory::None;
+
+        self
+    }
+
+    /// Instantiates a new context based on the builder's
     /// configuration.
     pub fn build(&self) -> Result<Sequoia> {
         let home = match &self.home {
@@ -137,8 +193,38 @@ impl SequoiaBuilder {
             Home::Stateless => None,
         };
 
+        let cert_store_path = match &self.cert_store_path {
+            StateDirectory::Default => {
+                // sequoia_directories::Home::data_dir does not (yet)
+                // respect PGP_CERT_D.  Workaround it until this issue
+                // is fixed:
+                //
+                // https://gitlab.com/sequoia-pgp/sequoia-directories/-/issues/2
+                if let Ok(path) = std::env::var("PGP_CERT_D") {
+                    let path = PathBuf::from(path);
+                    let path = std::path::absolute(path)
+                        .context("PGP_CERT_D")?;
+                    Some(path)
+                } else {
+                    home.as_ref()
+                        .map(|h| {
+                            h.data_dir(sequoia_directories::Component::CertD)
+                        })
+                }
+            }
+            StateDirectory::Absolute(path) => {
+                // We should have already checked that the path is an
+                // absolute path.
+                assert!(path.is_absolute());
+
+                Some(path.clone())
+            }
+            StateDirectory::None => None,
+        };
+
         Ok(Sequoia {
             home,
+            cert_store_path,
         })
     }
 }
