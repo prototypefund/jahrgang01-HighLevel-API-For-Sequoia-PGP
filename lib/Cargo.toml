@@ -26,7 +26,7 @@ sequoia-cert-store = { version = "0.7", default-features = false }
 sequoia-directories = "0.1"
 sequoia-ipc = { version = "0.36", default-features = false }
 sequoia-openpgp = { version = "2", default-features = false, features = ["compression"] }
-sequoia-wot = { version = "0.14", default-features = false }
+sequoia-wot = { version = "0.15", default-features = false }
 tempfile = "3.1"
 thiserror = "1"
 
@@ -34,6 +34,17 @@ thiserror = "1"
 
 [dev-dependencies]
 tempfile = "3.1"
+
+[features]
+default = [
+    "crypto-nettle",
+]
+crypto-nettle = ["sequoia-openpgp/crypto-nettle"]
+crypto-openssl = ["sequoia-openpgp/crypto-openssl"]
+crypto-botan = ["sequoia-openpgp/crypto-botan"]
+crypto-botan2 = ["sequoia-openpgp/crypto-botan2"]
+crypto-cng = ["sequoia-openpgp/crypto-cng"]
+crypto-rust = ["sequoia-openpgp/crypto-rust"]
 
 [target.'cfg(not(windows))'.dev-dependencies]
 # Enables a crypto backend for the tests:
