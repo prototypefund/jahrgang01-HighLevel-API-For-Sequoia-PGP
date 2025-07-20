@@ -206,7 +206,7 @@ fn paths(sq: Sq, _: inspect::paths::Command) -> Result<()> {
         )?;
     }
 
-    if let Some(cert_store) = sq.cert_store_base() {
+    if let Some(cert_store) = sq.sequoia.certificate_store_path() {
         p(&cert_store, "certificate store",
           "This holds all the certificates, indices for faster lookup, \
            and some additional certificates like the trust root.",

@@ -142,7 +142,6 @@ pub struct Sq<'store, 'rstore>
     pub time_is_now: bool,
     pub policy: &'rstore P<'rstore>,
     pub policy_as_of: SystemTime,
-    pub cert_store_path: Option<StateDirectory>,
     pub keyrings: Vec<PathBuf>,
     // Map from key fingerprint to cert fingerprint and the key.
     pub keyring_tsks: OnceCell<BTreeMap<
@@ -195,9 +194,7 @@ impl<'store: 'rstore, 'rstore> Sq<'store, 'rstore> {
 
     /// Returns whether the cert store is disabled.
     fn no_rw_cert_store(&self) -> bool {
-        self.cert_store_path.as_ref()
-            .map(|s| s.is_none())
-            .unwrap_or(self.sequoia.stateless())
+        self.sequoia.certificate_store_path().is_none()
     }
 
     /// Returns whether the key store is disabled.
@@ -205,26 +202,6 @@ impl<'store: 'rstore, 'rstore> Sq<'store, 'rstore> {
         self.key_store_path.as_ref()
             .map(|s| s.is_none())
             .unwrap_or(self.sequoia.stateless())
-    }
-
-    /// Returns the cert store's base directory, if it is enabled.
-    pub fn cert_store_base(&self) -> Option<PathBuf> {
-        let default = || if let Ok(path) = std::env::var("PGP_CERT_D") {
-            Some(PathBuf::from(path))
-        } else {
-            self.sequoia.home()
-                .map(|h| h.data_dir(sequoia_directories::Component::CertD))
-        };
-
-        if let Some(state) = self.cert_store_path.as_ref() {
-            match state {
-                StateDirectory::Absolute(p) => Some(p.clone()),
-                StateDirectory::Default => default(),
-                StateDirectory::None => None,
-            }
-        } else {
-            default()
-        }
     }
 
     /// Returns the cert store.
@@ -283,7 +260,7 @@ impl<'store: 'rstore, 'rstore> Sq<'store, 'rstore> {
         let mut cert_store = if ! self.no_rw_cert_store() {
             // Open the cert-d.
 
-            let path = self.cert_store_base()
+            let path = self.sequoia.certificate_store_path()
                 .expect("just checked that it is configured");
 
             create_dirs(&path)

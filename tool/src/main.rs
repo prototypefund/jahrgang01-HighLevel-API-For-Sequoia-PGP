@@ -332,6 +332,18 @@ fn real_main() -> Result<()> {
     } else {
         sequoia.stateless();
     }
+    if let Some(cert_store_path) = &c.cert_store {
+        match cert_store_path {
+            StateDirectory::Absolute(p) => {
+                sequoia.certificate_store_path(p)?;
+            }
+            StateDirectory::Default => (),
+            StateDirectory::None => {
+                sequoia.disable_certificate_store();
+            }
+        }
+
+    }
     let sequoia = sequoia.build()?;
 
     let sq = Sq {
@@ -344,7 +356,6 @@ fn real_main() -> Result<()> {
         time_is_now,
         policy_as_of,
         policy: &policy,
-        cert_store_path: c.cert_store.clone(),
         keyrings: c.keyring.clone(),
         keyring_tsks: Default::default(),
         cert_store: OnceCell::new(),
