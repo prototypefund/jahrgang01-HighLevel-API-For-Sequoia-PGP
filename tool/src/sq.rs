@@ -1,4 +1,5 @@
 use std::borrow::Borrow;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -46,6 +47,8 @@ use sequoia::key_store as keystore;
 use keystore::Protection;
 
 use sequoia::Sequoia;
+use sequoia::prompt;
+use sequoia::prompt::Prompt as _;
 use sequoia::types::FileStdinOrKeyHandle;
 use sequoia::types::PreferredUserID;
 use sequoia::types::TrustThreshold;
@@ -432,85 +435,14 @@ impl Sq {
                           may_prompt: bool,
                           allow_skipping: bool)
         -> Result<Key<key::SecretParts, R>>
-    where R: key::KeyRole + Clone
+    where R: key::KeyRole + Clone,
     {
-        tracer!(TRACE, "decrypt_key");
-        t!("Decrypting {}/{}, may prompt: {}, allow skipping: {}",
-           if let Some(cert) = cert {
-               cert.fingerprint().to_string()
-           } else {
-               "unknown cert".into()
-           },
-           key.fingerprint(),
-           may_prompt,
-           allow_skipping);
-        match key.secret() {
-            SecretKeyMaterial::Unencrypted(_) => {
-                t!("secret key material is unencrypted");
-                Ok(key)
-            }
-            SecretKeyMaterial::Encrypted(e) => {
-                t!("secret key material is encrypted");
-                if ! e.s2k().is_supported() {
-                    t!("s2k algorithm is not supported");
-                    return Err(anyhow::anyhow!(
-                        "Unsupported key protection mechanism"));
-                }
-
-                let password_cache = self.cached_passwords().collect::<Vec<_>>();
-                t!("Trying password cache ({} entries)", password_cache.len());
-                for p in password_cache.iter() {
-                    if let Ok(unencrypted) = e.decrypt(&key, &p) {
-                        let (key, _) = key.add_secret(unencrypted.into());
-                        return Ok(key);
-                    }
-                }
-                drop(password_cache);
-
-                let prompt = if let Some(cert) = cert {
-                    format!("{}/{} {}",
-                            cert.keyid(), key.keyid(),
-                            self.best_userid(cert, true).display())
-                } else {
-                    format!("{}", key.keyid())
-                };
-
-                if ! may_prompt {
-                    t!("Didn't decrypt the key, and prompting is disabled.  \
-                        Giving up");
-                    return Err(anyhow::anyhow!(
-                        "Unable to decrypt secret key material for {}", prompt))
-                }
-
-                loop {
-                    // Prompt the user.
-                    let result = if allow_skipping {
-                        password::prompt_to_unlock_or_cancel(self, &prompt)
-                    } else {
-                        password::prompt_to_unlock(self, &prompt).map(Some)
-                    };
-                    match result {
-                        Ok(None) => break, // Give up.
-                        Ok(Some(p)) => {
-                            if let Ok(unencrypted) = e.decrypt(&key, &p) {
-                                let (key, _) = key.add_secret(unencrypted.into());
-                                self.cache_password(p);
-                                return Ok(key);
-                            }
-
-                            weprintln!("Incorrect password.");
-                        }
-                        Err(err) => {
-                            weprintln!("While reading password: {}", err);
-                            break;
-                        }
-                    }
-                }
-
-                t!("Didn't decrypt the key, and user gave up.");
-                Err(anyhow::anyhow!("Key {}: Unable to decrypt secret key material",
-                                    key.keyid().to_hex()))
-            }
+        if may_prompt {
+            let prompt = password::Prompt::new(self, allow_skipping);
+            self.sequoia.decrypt_key(cert, key, allow_skipping, prompt)
+        } else {
+            let prompt = prompt::Cancel::new();
+            self.sequoia.decrypt_key(cert, key, allow_skipping, prompt)
         }
     }
 
@@ -610,8 +542,6 @@ impl Sq {
 
             let remote_keys = ks.find_key(ka.key().key_handle())?;
 
-            let uid = self.best_userid(ka.cert(), true);
-
             // XXX: Be a bit smarter.  If there are multiple
             // keys, sort them so that we try the easiest one
             // first (available, no password).
@@ -629,15 +559,29 @@ impl Sq {
                         }
 
                         loop {
-                            let p = password::prompt_to_unlock(self, &format!(
-                                "{}/{}, {}",
-                                ka.cert().keyid(), ka.key().keyid(),
-                                uid.display()))?;
+                            let prompt = password::Prompt::new(self, true);
 
-                            if p == "".into() {
-                                weprintln!("Giving up.");
-                                continue 'key;
-                            }
+                            let mut context
+                                = prompt::ContextBuilder::password(
+                                    prompt::Reason::LockKey)
+                                .sequoia(&self.sequoia)
+                                .cert(Cow::Borrowed(ka.cert()))
+                                .key(key.fingerprint())
+                                .build();
+
+                            let p = match prompt.prompt(&mut context)? {
+                                prompt::Response::Password(p) => p,
+                                prompt::Response::NoPassword => {
+                                    weprintln!("Giving up.");
+                                    continue 'key;
+                                }
+                                unknown => {
+                                    unreachable!("Internal error: LockKey \
+                                                  should return a password, \
+                                                  but got: {:?}",
+                                                 unknown);
+                                }
+                            };
 
                             match key.unlock(p.clone()) {
                                 Ok(()) => {
