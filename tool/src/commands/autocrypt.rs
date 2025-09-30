@@ -83,13 +83,11 @@ pub fn import_certs(sq: &Sq, source: &mut Box<dyn BufferedReader<Cookie>>,
     let prompt = password::Prompt::new(sq, true);
 
     use sequoia::decrypt::Helper;
-    let mut helper = Helper::new(
+    let mut helper: Helper = Helper::new(
         &sq.sequoia,
         1, // Require one trusted signature...
         Some(vec![sender_cert.clone()]), // ... from this cert.
-        vec![], vec![], false,
-        sq.batch,
-        prompt);
+        vec![], vec![], prompt);
     helper.quiet(true);
 
     let policy = sq.policy().clone();

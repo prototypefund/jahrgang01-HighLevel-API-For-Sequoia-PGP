@@ -6,29 +6,24 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use sequoia_openpgp as openpgp;
 use openpgp::types::SymmetricAlgorithm;
-use openpgp::fmt::hex;
 use openpgp::KeyHandle;
 use openpgp::crypto;
 use openpgp::{Fingerprint, Cert, KeyID, Result};
 use openpgp::packet;
 use openpgp::packet::prelude::*;
-use openpgp::parse::{
-    Parse,
-    PacketParser,
-    PacketParserResult,
-};
+use openpgp::parse::Parse;
+use openpgp::parse::PacketParser;
+use openpgp::parse::PacketParserResult;
 use openpgp::parse::stream::DecryptionHelper;
 use openpgp::parse::stream::DecryptorBuilder;
 use openpgp::parse::stream::MessageStructure;
 use openpgp::parse::stream;
 use openpgp::types::KeyFlags;
-
-use sequoia_cert_store as cert_store;
-use cert_store::store::StoreError;
 
 use sequoia_keystore as keystore;
 
@@ -37,83 +32,266 @@ use crate::prompt::Prompt as _;
 use crate::prompt::check::CheckRemoteKey;
 use crate::prompt::check::CheckSkesks;
 use crate::prompt;
-use crate::transitional::output::cert::emit_cert;
+use crate::types::PreferredUserID;
 use crate::types::SessionKey;
 use crate::verify::VerificationHelper;
 use crate::verify;
 
 const TRACE: bool = false;
 
+/// The trait for collecting output.
+pub trait Stream {
+    /// Output from [`decrypt`](Builder::decrypt) and
+    /// [`decrypt_unwrap`](Builder::decrypt_unwrap).
+    fn output(&mut self, params: &Params, output: Output) -> Result<()>;
+}
 
-impl Sequoia {
-    pub fn decrypt<P, S>(&self,
-                         input: &mut (dyn io::Read + Sync + Send),
-                         output: &mut dyn io::Write,
-                         signatures: usize, certs: Vec<Cert>, secrets: Vec<Cert>,
-                         dump_session_key: bool,
-                         sk: Vec<SessionKey>,
-                         batch: bool,
-                         prompt: P,
-                         verify_output_stream: S)
-        -> Result<()>
+impl<T> Stream for Box<T>
+where
+    T: Stream + ?Sized
+{
+    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+        self.as_mut().output(params, output)
+    }
+}
+
+/// Collects the output in the specified vector.
+impl Stream for &mut Vec<Output> {
+    fn output(&mut self, _params: &Params, output: Output) -> Result<()> {
+        self.push(output);
+        Ok(())
+    }
+}
+
+/// Discards the output.
+impl Stream for () {
+    fn output(&mut self, _params: &Params, _output: Output) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The decryption parameters.
+///
+/// These parameters are used by [`Sequoia::decrypt`], etc.
+#[derive(Clone)]
+pub struct Params<'sequoia> {
+    vparams: verify::Params<'sequoia>,
+    secret_keys: Vec<Cert>,
+    session_keys: Vec<SessionKey>,
+}
+
+impl<'sequoia> Params<'sequoia> {
+    /// Returns the `Sequoia` instance.
+    pub fn sequoia(&self) -> &'sequoia Sequoia {
+        self.vparams.sequoia()
+    }
+
+    /// Returns the number of signatures that have to be authenticated
+    /// for the verification to succeed.
+    ///
+    /// See [`Builder::signatures`].
+    pub fn signatures(&self) -> usize {
+        self.vparams.signatures()
+    }
+
+    /// Returns the set of designated signers.
+    ///
+    /// See [`Builder::designated_signers`].
+    pub fn designated_signers(&self) -> Option<&[Cert]> {
+        self.vparams.designated_signers()
+    }
+
+    /// Returns the verification parameters.
+    pub fn verify_params(&self) -> &verify::Params<'sequoia> {
+        &self.vparams
+    }
+
+    /// Returns the pre-loaded secret keys.
+    ///
+    /// See [`Builder::secret_keys`].
+    pub fn secret_keys(&self) -> &[Cert] {
+        &self.secret_keys[..]
+    }
+
+    /// Returns the pre-loaded session keys.
+    pub fn session_keys(&self) -> &[SessionKey] {
+        &self.session_keys[..]
+    }
+}
+
+/// Verify signatures.
+///
+/// This command builder is used to verify signatures.
+pub struct Builder<'sequoia> {
+    params: Params<'sequoia>,
+}
+
+impl<'sequoia> Builder<'sequoia> {
+    /// Returns the parameters.
+    ///
+    /// This is useful for examining the builder's configuration.
+    pub fn params(&self) -> &Params<'sequoia> {
+        &self.params
+    }
+
+    /// Sets the number of required authenticated signatures.
+    ///
+    /// The default depends on the designated signers setting.  If
+    /// set, one authenticated signature is required.  Otherwise, no
+    /// authenticated signatures are required.
+    ///
+    /// Note: [`decrypt_unwrap`](Builder::decrypt_unwrap) does not
+    /// check a signing policy and silentlys ignore this parameter.
+    pub fn signatures(&mut self, signatures: usize) -> &mut Self {
+        self.params.vparams.signatures = signatures;
+
+        self
+    }
+
+    /// Sets the designated signers.
+    ///
+    /// The specified certificates (and no other certificates) are
+    /// considered authenticated.
+    ///
+    /// By default, signer certificates are authenticated using the
+    /// web of trust using certificates from the certificate store
+    /// (unless disabled with [`SequoiaBuilder::stateless`]) and any
+    /// configured keyrings (see [`SequoiaBuiler::add_keyring`]).
+    /// This disables the use of the web of trust and only considers
+    /// signatures by the specified certificates.
+    ///
+    /// Note: [`decrypt_unwrap`](Builder::decrypt_unwrap) does not
+    /// check a signing policy and silentlys ignore this parameter.
+    ///
+    ///   [`SequoiaBuilder::stateless`]: crate::SequoiaBuilder::stateless
+    ///   [`SequoiaBuiler::add_keyring`]: crate::SequoiaBuilder::add_keyring
+    pub fn designated_signers(&mut self, certs: Vec<Cert>) -> &mut Self {
+        self.params.vparams.designated_signers = Some(certs);
+
+        self
+    }
+
+    /// Sets the secret keys to try.
+    pub fn secret_keys(&mut self, secret_keys: Vec<Cert>) -> &mut Self {
+        self.params.secret_keys = secret_keys;
+
+        self
+    }
+
+    /// Sets session keys to try.
+    pub fn session_keys(&mut self, session_keys: Vec<SessionKey>) -> &mut Self {
+        self.params.session_keys = session_keys;
+
+        self
+    }
+
+    /// Decrypt the specified message with the configured parameters.
+    ///
+    /// Returns `Ok` if the message could be verified.  See
+    /// [`verify::Builder`] for details.  Note: as documented in
+    /// [`Builder::designated_signers`], the signing policy is
+    /// slightly different when decrypting a message vs. verifying a
+    /// signed message: when decrypting a message, if no designated
+    /// signers have been set, no authenticated signatures are
+    /// required by default.
+    pub fn decrypt<'a, I, O, S, P>(&self, input: I, mut output: O,
+                                   prompt: P, stream: S) -> Result<()>
     where
+        I: std::io::Read + Send + Sync,
+        O: std::io::Write + Send + Sync,
+        S: Stream + verify::Stream + 'a,
         P: prompt::Prompt,
-        S: verify::Stream,
     {
-        let mut helper = Helper::new(
-            self, signatures,
-            if certs.is_empty() {
-                None
-            } else {
-                Some(certs.clone())
+        let &Builder {
+            params: Params {
+                vparams: verify::Params {
+                    sequoia,
+                    detached_sig_arg: _,
+                    detached_sig_value: _,
+                    signatures,
+                    ref designated_signers,
+                },
+                ref secret_keys,
+                ref session_keys,
             },
-            secrets, sk, dump_session_key, batch, prompt);
+        } = self;
 
-        // XXX: Transitional hack.  Remove once we move decrypt into the
-        // library.
-        let params = verify::Params {
-            sequoia: self,
-            detached_sig_arg: None,
-            detached_sig_value: None,
-            signatures,
-            designated_signers: if certs.is_empty() {
-                None
-            } else {
-                Some(certs)
-            },
-        };
+        let proxy: Rc<RefCell<Box<dyn verify::VerifyDecryptStream>>>
+            = Rc::new(RefCell::new(Box::new(StreamProxy {
+                stream: Box::new(stream),
+                params: &self.params,
+            })));
+
+        let mut helper = Helper::new(
+            sequoia, signatures, designated_signers.clone(),
+            secret_keys.clone(), session_keys.clone(), prompt);
+
+        helper.stream
+            = Some((Rc::clone(&proxy),
+                    &self.params));
         helper.vhelper.stream
-            = Some((Box::new(verify_output_stream), Cow::Owned(params)));
+            = Some((Rc::clone(&proxy),
+                    Cow::Borrowed(&self.params.vparams)));
 
         let mut decryptor = DecryptorBuilder::from_reader(input)?
-            .with_policy(self.policy(), None, helper)
+            .with_policy(sequoia.policy(), None, helper)
             .context("Decryption failed")?;
 
-        io::copy(&mut decryptor, output).context("Decryption failed")?;
+        io::copy(&mut decryptor, &mut output).context("Decryption failed")?;
 
-        let helper = decryptor.into_helper();
-        helper.print_status();
-        helper.vhelper.print_status();
         Ok(())
     }
 
-    pub fn decrypt_unwrap<P>(&self,
-                             input: &mut (dyn io::Read + Sync + Send),
-                             output: &mut dyn io::Write,
-                             secrets: Vec<Cert>,
-                             session_keys: Vec<SessionKey>,
-                             dump_session_key: bool,
-                             batch: bool,
-                             prompt: P)
+    /// Decrypts the outer most encryption container with the
+    /// configured parameters.
+    ///
+    /// Unlike [`Sequoia::decrypt`], this does not process the
+    /// contents of the encryption container; it returns the content
+    /// as is.  This is normally an OpenPGP message.
+    ///
+    /// Since this function does not process the content of the
+    /// encryption container, it also does not verify the signatures.
+    /// Thus, the signing policy parameters are completely ignored.
+    pub fn decrypt_unwrap<I, O, S, P>(&self,
+                                      input: I, mut output: O,
+                                      prompt: P, stream: S)
         -> Result<()>
     where
-        P: prompt::Prompt
+        I: std::io::Read + Send + Sync,
+        O: std::io::Write + Send + Sync,
+        S: Stream + verify::Stream,
+        P: prompt::Prompt,
     {
-        let mut helper = Helper::new(self, 0, None, secrets,
-                                     session_keys,
-                                     dump_session_key,
-                                     batch,
-                                     prompt);
+        let &Builder {
+            params: Params {
+                vparams: verify::Params {
+                    sequoia,
+                    detached_sig_arg: _,
+                    detached_sig_value: _,
+                    signatures: _,
+                    designated_signers: _,
+                },
+                ref secret_keys,
+                ref session_keys,
+            },
+        } = self;
+
+        let proxy: Rc<RefCell<Box<dyn verify::VerifyDecryptStream>>>
+            = Rc::new(RefCell::new(Box::new(StreamProxy {
+                stream: Box::new(stream),
+                params: &self.params,
+            })));
+
+        let mut helper = Helper::new(
+            sequoia, 0, None,
+            secret_keys.clone(), session_keys.clone(), prompt);
+
+        helper.stream
+            = Some((Rc::clone(&proxy),
+                    &self.params));
+        helper.vhelper.stream
+            = Some((Rc::clone(&proxy),
+                    Cow::Borrowed(&self.params.vparams)));
 
         let mut ppr = PacketParser::from_reader(input)?;
 
@@ -140,7 +318,7 @@ impl Sequoia {
                                 "No session key".into()).into());
                     }
 
-                    io::copy(&mut pp, output)?;
+                    io::copy(&mut pp, &mut output)?;
                     return Ok(());
                 },
                 #[allow(deprecated)]
@@ -163,16 +341,177 @@ impl Sequoia {
     }
 }
 
-pub struct Helper<'c> {
+/// A key is locked, but not trying cached passwords, because the
+/// key may be protected by a retry counter.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct NotTryingCachedPasswords {
+    pub key_handle: KeyHandle,
+    pub userid: PreferredUserID,
+    pub cert: Option<Cert>,
+}
+
+/// We decrypted a PKESK, but the session key was not able to decrypt
+/// the message.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct BadSessionKey {
+    pub key_handle: KeyHandle,
+    pub userid: PreferredUserID,
+    pub cert: Option<Cert>,
+}
+
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct KeyStoreUnreachable {
+    pub error: anyhow::Error,
+}
+
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+pub enum Info {
+    /// A key is locked, but not trying cached passwords, because the
+    /// key may be protected by a retry counter.
+    #[error("{}, {} is locked, but not trying cached passwords, \
+             because the key may be protected by a retry counter.",
+            .0.key_handle, .0.userid.display())]
+    NotTryingCachedPasswords(NotTryingCachedPasswords),
+
+    /// Decrypted a session key, but the session key was not able to
+    /// decrypt the message.
+    #[error("Unlocked {}, {}, but it failed to decrypt the message",
+            .0.key_handle, .0.userid.display())]
+    BadSessionKey(BadSessionKey),
+
+    /// The key store is enabled, but we were unable to the connect to
+    /// it.
+    #[error("Warning: unable to connect to keystore: {}",
+            .0.error)]
+    KeyStoreUnreachable(KeyStoreUnreachable),
+}
+
+/// The message was decrypted using the specified decryptor.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct Decrypted {
+    pub decryptor: Decryptor,
+    pub session_key: crypto::SessionKey,
+}
+
+/// The message could not be decrypted.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct DecryptionFailed {
+    pub pkesks: Vec<PKESK>,
+    pub skesks: Vec<SKESK>,
+}
+
+/// Information about the operation.
+///
+/// This includes summary statistics.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct Report {
+    pub verification: verify::Report,
+}
+
+/// The variants of this enum are the different types of output that
+/// [`decrypt`](Builder::decrypt) and
+/// [`decrypt_unwrap`](Builder::decrypt_unwrap) emit.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Output {
+    Info(Info),
+    Decrypted(Decrypted),
+    DecryptionFailed(DecryptionFailed),
+    MessageStructure(verify::MessageStructure),
+    Report(Report),
+}
+
+impl Sequoia {
+    /// Returns a builder for decrypting and verifying messages.
+    ///
+    /// See [`Builder`] for details.
+    pub fn decrypt<'sequoia>(&'sequoia self) -> Builder<'sequoia> {
+        Builder {
+            params: Params {
+                vparams: verify::Params {
+                    sequoia: self,
+                    detached_sig_arg: None,
+                    detached_sig_value: None,
+                    signatures: 10,
+                    designated_signers: None,
+                },
+                secret_keys: Vec::new(),
+                session_keys: Vec::new(),
+            },
+        }
+    }
+}
+
+/// The certificate, SKESK, or session key that was used to decrypt
+/// the SEIPD packet.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum Decryptor {
+    /// The certificate was used to decrypt the SEIPD packet.
+    Cert(Cert, Key<key::PublicParts, key::UnspecifiedRole>),
+
+    /// The key was used to decrypt the SEIPD packet.
+    ///
+    /// If the certificate is available, [`Decryptor::Cert`] will be
+    /// returned.  However, it may happen that a key is available, but
+    /// the certificate is not available.  In this case, this variant
+    /// is returned.
+    Key(Key<key::PublicParts, key::UnspecifiedRole>),
+
+    /// The SKESK was used to decrypt the SEIPD packet.
+    SKESK(SKESK),
+
+    /// The preloaded-session key was used to decrypt the SEIPD
+    /// packet.
+    SessionKey(SessionKey),
+}
+
+struct StreamProxy<'a> {
+    stream: Box<dyn verify::VerifyDecryptStream + 'a>,
+    params: &'a Params<'a>,
+}
+
+impl verify::Stream for StreamProxy<'_>
+{
+    fn output(&mut self, _params: &verify::Params, output: verify::Output)
+        -> Result<()>
+    {
+        let output = match output {
+            verify::Output::Report(report) => {
+                Output::Report(Report {
+                    verification: report,
+                })
+            },
+            verify::Output::MessageStructure(s) => {
+                Output::MessageStructure(s)
+            },
+        };
+        Stream::output(&mut self.stream, self.params, output)
+    }
+}
+
+impl Stream for StreamProxy<'_>
+{
+    fn output(&mut self, _params: &Params, output: Output) -> Result<()> {
+        self.stream.output(self.params, output)
+    }
+}
+
+pub struct Helper<'c>
+{
     sequoia: &'c Sequoia,
+    stream: Option<(Rc<RefCell<Box<dyn verify::VerifyDecryptStream + 'c>>>, &'c Params<'c>)>,
     vhelper: VerificationHelper<'c>,
     secret_keys: HashMap<KeyID, (Cert, Key<key::SecretParts, key::UnspecifiedRole>)>,
     key_identities: HashMap<KeyID, Arc<Cert>>,
     session_keys: Vec<SessionKey>,
-    dump_session_key: bool,
-
-    /// XXX transitional: Remove.
-    batch: bool,
 
     /// The fingerprint of the public key that we used to the decrypt
     /// the message.  If None and decryption was success then we
@@ -198,10 +537,10 @@ impl<'c> std::ops::DerefMut for Helper<'c> {
 
 impl<'c> Helper<'c> {
     pub fn new<P>(sequoia: &'c Sequoia,
-                  signatures: usize, certs: Option<Vec<Cert>>, secrets: Vec<Cert>,
+                  signatures: usize,
+                  certs: Option<Vec<Cert>>,
+                  secret_keys: Vec<Cert>,
                   session_keys: Vec<SessionKey>,
-                  dump_session_key: bool,
-                  batch: bool,
                   prompt: P)
         -> Self
     where
@@ -210,7 +549,7 @@ impl<'c> Helper<'c> {
         let mut keys: HashMap<KeyID, (Cert, Key<key::SecretParts, key::UnspecifiedRole>)>
             = HashMap::new();
         let mut identities: HashMap<KeyID, Arc<Cert>> = HashMap::new();
-        for tsk in secrets {
+        for tsk in secret_keys {
             let cert = Arc::new(tsk.clone().strip_secret_key_material());
             for ka in tsk.keys().secret()
                 // XXX: Should use the message's creation time that we do not know.
@@ -226,30 +565,35 @@ impl<'c> Helper<'c> {
 
         Helper {
             sequoia: &sequoia,
-            vhelper: VerificationHelper::new(
-                &sequoia, signatures, certs),
+            stream: None,
+            vhelper: VerificationHelper::new(&sequoia, signatures, certs),
             secret_keys: keys,
             key_identities: identities,
             session_keys,
-            dump_session_key,
-            batch,
             decryptor: RefCell::new(None),
             prompt: Box::new(prompt),
+        }
+    }
+
+    /// Emit some output.
+    fn output(&self, output: Output) -> Result<()> {
+        use std::ops::DerefMut;
+        if let Some((stream, params)) = self.stream.as_ref() {
+            let mut stream = stream.borrow_mut();
+            Stream::output(stream.deref_mut().as_mut(), params, output)
+        } else {
+            Ok(())
         }
     }
 
     /// Checks if a session key can decrypt the packet parser using
     /// `decrypt`.
     fn try_session_key(&self, fpr: &Fingerprint,
-                       algo: Option<SymmetricAlgorithm>, sk: crypto::SessionKey,
+                       algo: Option<SymmetricAlgorithm>, sk: &crypto::SessionKey,
                        decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &crypto::SessionKey) -> bool)
                        -> Option<Option<Cert>>
     {
-        if decrypt(algo, &sk) {
-            if self.dump_session_key {
-                weprintln!("Session key: {}", hex::encode(&sk));
-            }
-
+        if decrypt(algo, sk) {
             // XXX: make key identities map to certs, and failing that
             // look into the cert store.
             let cert = self.key_identities.get(&KeyID::from(fpr)).cloned();
@@ -260,6 +604,7 @@ impl<'c> Helper<'c> {
                 // But fall back to the public key's fingerprint.
                 self.decryptor.replace(Some(fpr.clone()));
             }
+
             Some(cert.map(|c| (*c).clone()))
         } else {
             None
@@ -268,32 +613,35 @@ impl<'c> Helper<'c> {
 
     /// Tries to decrypt the given PKESK packet with `keypair` and try
     /// to decrypt the packet parser using `decrypt`.
+    ///
+    /// The outer Result is the error returned by the output callback.
     fn try_decrypt(&self, pkesk: &PKESK,
                    sym_algo: Option<SymmetricAlgorithm>,
                    keypair: &mut dyn crypto::Decryptor,
                    decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &crypto::SessionKey) -> bool)
-                   -> Option<Option<Cert>>
+                   -> Result<Option<Option<Cert>>>
     {
         let fpr = keypair.public().fingerprint();
-        let (sym_algo, sk) = pkesk.decrypt(&mut *keypair, sym_algo)?;
-        self.try_session_key(&fpr, sym_algo, sk, decrypt)
-    }
-
-    /// Prints what certificate was used to decrypt the message.
-    fn print_status(&self) {
-        make_qprintln!(self.quiet);
-
-        let decryptor = self.decryptor.borrow();
-        if let Some(ref fpr) = *decryptor {
-            let kh = KeyHandle::from(fpr);
-
-            if let Ok(cert) = self.sequoia.lookup_one(kh, None, true) {
-                qprintln!("Decrypted by {}, {}",
-                          cert.fingerprint(),
-                          self.sequoia.best_userid(&cert, true).display());
+        let Some((sym_algo, sk)) = pkesk.decrypt(&mut *keypair, sym_algo) else {
+            return Ok(None);
+        };
+        if let Some(decrypted) = self.try_session_key(&fpr, sym_algo, &sk, decrypt) {
+            let output = if let Some(cert) = decrypted.as_ref() {
+                Output::Decrypted(Decrypted {
+                    decryptor: Decryptor::Cert(cert.clone(), keypair.public().clone()),
+                    session_key: sk,
+                })
             } else {
-                qprintln!("Decrypted by {}, unknown", fpr);
-            }
+                Output::Decrypted(Decrypted {
+                    decryptor: Decryptor::Key(keypair.public().clone()),
+                    session_key: sk,
+                })
+            };
+            self.output(output)?;
+
+            Ok(Some(decrypted))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -328,8 +676,6 @@ impl<'c> DecryptionHelper for Helper<'c> {
                .join(", "));
         }
 
-        make_qprintln!(self.quiet);
-
         // Before anything else, try the session keys
         t!("Trying the {} session keys", self.session_keys.len());
         for sk in &self.session_keys {
@@ -343,8 +689,10 @@ impl<'c> DecryptionHelper for Helper<'c> {
                     .any(|sa| decrypt(Some(sa), &sk.session_key))
             };
             if decrypted {
-                qprintln!("Encrypted with Session Key {}",
-                          sk.display_sensitive());
+                self.output(Output::Decrypted(Decrypted {
+                    decryptor: Decryptor::SessionKey(sk.clone()),
+                    session_key: sk.session_key.clone(),
+                }))?;
                 return Ok(None);
             }
         }
@@ -352,23 +700,26 @@ impl<'c> DecryptionHelper for Helper<'c> {
         // Now, we try the secret keys that the user supplied on the
         // command line.
 
+        // The outer Result is the error returned by the output callback.
         let mut decrypt_key = |slf: &Self, pkesk, cert, key: &Key<_, _>, may_prompt: bool| {
             let cancel_;
             let prompt: &Box<dyn prompt::Prompt> = if may_prompt {
-                &self.prompt
+                &slf.prompt
             } else {
                 cancel_ = Box::new(prompt::Cancel::new()) as Box<dyn prompt::Prompt>;
                 &cancel_
             };
 
-            slf.vhelper.sequoia().decrypt_key(Some(cert), key.clone(), true, prompt)
-                .ok()
-                .and_then(|key| {
-                    let mut keypair = key.into_keypair()
-                        .expect("decrypted secret key material");
+            if let Ok(key) = slf.vhelper.sequoia()
+                .decrypt_key(Some(cert), key.clone(), true, prompt)
+            {
+                let mut keypair = key.into_keypair()
+                    .expect("decrypted secret key material");
 
-                    slf.try_decrypt(pkesk, sym_algo, &mut keypair, decrypt)
-                })
+                slf.try_decrypt(pkesk, sym_algo, &mut keypair, decrypt)
+            } else {
+                Ok(None)
+            }
         };
 
         // First, we try those keys that we can use without prompting
@@ -378,7 +729,7 @@ impl<'c> DecryptionHelper for Helper<'c> {
             let keyid = pkesk.recipient().map(KeyID::from)
                 .unwrap_or_else(KeyID::wildcard);
             if let Some((cert, key)) = self.secret_keys.get(&keyid) {
-                if let Some(fp) = decrypt_key(self, pkesk, cert, key, false) {
+                if let Some(fp) = decrypt_key(self, pkesk, cert, key, false)? {
                     return Ok(fp);
                 }
             }
@@ -397,7 +748,7 @@ impl<'c> DecryptionHelper for Helper<'c> {
             if let Some((cert, key)) = keyid.as_ref()
                 .and_then(|k| self.secret_keys.get(k))
             {
-                if let Some(fp) = decrypt_key(self, pkesk, cert, key, true) {
+                if let Some(fp) = decrypt_key(self, pkesk, cert, key, true)? {
                     return Ok(fp);
                 }
             }
@@ -409,7 +760,7 @@ impl<'c> DecryptionHelper for Helper<'c> {
         t!("Trying unencrypted PKESKs for wildcard recipient");
         for pkesk in pkesks.iter().filter(|p| p.recipient().is_none()) {
             for (cert, key) in self.secret_keys.values() {
-                if let Some(fp) = decrypt_key(self, pkesk, cert, key, false) {
+                if let Some(fp) = decrypt_key(self, pkesk, cert, key, false)? {
                     return Ok(fp);
                 }
             }
@@ -426,7 +777,7 @@ impl<'c> DecryptionHelper for Helper<'c> {
             }
 
             for (cert, key) in self.secret_keys.values() {
-                if let Some(fp) = decrypt_key(self, pkesk, cert, key, true) {
+                if let Some(fp) = decrypt_key(self, pkesk, cert, key, true)? {
                     return Ok(fp);
                 }
             }
@@ -442,8 +793,27 @@ impl<'c> DecryptionHelper for Helper<'c> {
                     Ok((_i, fpr, sym_algo, sk)) => {
                         if let Some(fp) =
                             self.try_session_key(
-                                &fpr, sym_algo, sk, decrypt)
+                                &fpr, sym_algo, &sk, decrypt)
                         {
+                            let keys = ks.find_key(KeyHandle::from(&fpr))
+                                .with_context(|| {
+                                    format!("Looking up {}", fpr)
+                                })?;
+                            let Some(key) = keys.into_iter().next() else {
+                                // find_key should never return an
+                                // empty result.  Instead it should
+                                // return an error.  But be tolerant,
+                                // just in case.
+                                return Err(anyhow::anyhow!("Key for {} not found", fpr));
+                            };
+
+                            self.output(
+                                Output::Decrypted(Decrypted {
+                                    decryptor: Decryptor::Key(
+                                        key.public_key().clone()),
+                                    session_key: sk,
+                                }))?;
+
                             return Ok(fp);
                         }
                     }
@@ -483,7 +853,7 @@ impl<'c> DecryptionHelper for Helper<'c> {
                                     // protected by a retry counter,
                                     // try the cached passwords.
                                     //
-                                    // Right now,we only try the
+                                    // Right now, we only try the
                                     // password cache with keys
                                     // managed by the softkeys
                                     // backend, which we know are not
@@ -524,31 +894,22 @@ impl<'c> DecryptionHelper for Helper<'c> {
                                             for password in password_cache.iter() {
                                                 if let Ok(()) = key.unlock(password.clone()) {
                                                     if let Some(fp) = self.try_decrypt(
-                                                        &pkesk, sym_algo, &mut key, decrypt)
+                                                        &pkesk, sym_algo, &mut key, decrypt)?
                                                     {
                                                         return Ok(fp);
                                                     }
                                                 }
                                             }
                                         } else {
-                                            eprintln!(
-                                                "{}, {} is locked, but not \
-                                                 trying cached passwords, \
-                                                 because the key may be \
-                                                 protected by a retry counter.",
-                                                keyid, userid.display());
+                                            self.output(Output::Info(Info::NotTryingCachedPasswords(
+                                                NotTryingCachedPasswords {
+                                                    key_handle: key.key_handle(),
+                                                    userid: userid.clone(),
+                                                    cert: cert.as_ref().ok().map(Clone::clone),
+                                                })))?
                                         }
                                     }
                                     drop(password_cache);
-
-                                    if self.batch {
-                                        eprintln!(
-                                            "{}, {} is locked, but not \
-                                             prompting for a password, \
-                                             because you passed --batch.",
-                                            keyid, userid.display());
-                                        break;
-                                    }
 
                                     let mut context = prompt::ContextBuilder::password(
                                         prompt::Reason::UnlockKey)
@@ -566,22 +927,20 @@ impl<'c> DecryptionHelper for Helper<'c> {
                                         Ok(prompt::Response::Password(_)) => {
                                             if checker.unlocked() {
                                                 if let Some(fp) = self.try_decrypt(
-                                                    &pkesk, sym_algo, &mut key, decrypt)
+                                                    &pkesk, sym_algo, &mut key, decrypt)?
                                                 {
                                                     return Ok(fp);
                                                 } else {
-                                                    weprintln!(
-                                                        "Unlocked {}, {}, but it failed \
-                                                         to decrypt the message",
-                                                        keyid,
-                                                        userid.display());
+                                                    self.output(Output::Info(Info::BadSessionKey(
+                                                        BadSessionKey {
+                                                            key_handle: key.key_handle(),
+                                                            userid: userid.clone(),
+                                                            cert: cert.as_ref().ok().map(Clone::clone),
+                                                        })))?;
                                                 }
                                             }
                                         }
                                         Ok(prompt::Response::NoPassword) => {
-                                            weprintln!("Skipping {}, {}",
-                                                       keyid,
-                                                       userid.display());
                                         }
                                         Err(prompt::Error::Cancelled(_)) => {
                                             // Skip.
@@ -602,52 +961,20 @@ impl<'c> DecryptionHelper for Helper<'c> {
                 }
             }
             Err(err) => {
-                weprintln!("Warning: unable to connect to keystore: {}",
-                           err);
+                self.output(Output::Info(Info::KeyStoreUnreachable(
+                    KeyStoreUnreachable {
+                        error: err,
+                    })))?;
             }
         }
 
         if skesks.is_empty() {
-            weprintln!("No key to decrypt message.  The message appears \
-                        to be encrypted to:");
-            weprintln!();
+            self.output(
+                Output::DecryptionFailed(DecryptionFailed {
+                    pkesks: pkesks.to_vec(),
+                    skesks: skesks.to_vec(),
+                }))?;
 
-            for recipient in pkesks.iter().map(|p| p.recipient()) {
-                if let Some(r) = recipient {
-                    let certs = self.sequoia.lookup(
-                        std::iter::once(&r),
-                        Some(KeyFlags::empty()
-                             .set_storage_encryption()
-                             .set_transport_encryption()),
-                        false,
-                        true);
-
-                    match certs {
-                        Ok(certs) => {
-                            for cert in certs {
-                                emit_cert(&mut io::stderr(), self.sequoia, &cert)?;
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(StoreError::NotFound(_))
-                                = err.downcast_ref()
-                            {
-                                weprintln!(initial_indent = " - ",
-                                           "{}, certificate not found", r);
-                            } else {
-                                weprintln!(initial_indent = " - ",
-                                           "{}, error looking up certificate: {}",
-                                           r, err);
-                            }
-                        }
-                    }
-                } else {
-                    weprintln!(initial_indent = " - ",
-                               "anonymous recipient, certificate not found");
-                }
-            }
-
-            weprintln!();
             return Err(anyhow::anyhow!("No key to decrypt message"));
         }
 
@@ -658,9 +985,10 @@ impl<'c> DecryptionHelper for Helper<'c> {
                 if let Some(sk) = skesk.decrypt(&password).ok()
                     .and_then(|(algo, sk)| { if decrypt(algo, &sk) { Some(sk) } else { None }})
                 {
-                    if self.dump_session_key {
-                        weprintln!("Session key: {}", hex::encode(&sk));
-                    }
+                    self.output(Output::Decrypted(Decrypted {
+                        decryptor: Decryptor::SKESK(skesk.clone()),
+                        session_key: sk,
+                    }))?;
                     return Ok(None);
                 }
             }
@@ -674,14 +1002,15 @@ impl<'c> DecryptionHelper for Helper<'c> {
                 prompt::Reason::DecryptMessage)
             .sequoia(&self.vhelper.sequoia())
             .build();
-        match self.prompt.prompt(&mut context, &mut checker) {
+        let result = match self.prompt.prompt(&mut context, &mut checker) {
             Ok(prompt::Response::Password(p)) => {
                 self.sequoia.cache_password(p);
 
-                if let Some((_i, sk)) = checker.resolve() {
-                    if self.dump_session_key {
-                        weprintln!("Session key: {}", hex::encode(&sk));
-                    }
+                if let Some((i, sk)) = checker.resolve() {
+                    self.output(Output::Decrypted(Decrypted {
+                        decryptor: Decryptor::SKESK(skesks[i].clone()),
+                        session_key: sk,
+                    }))?;
                     Ok(None)
                 } else {
                     // We shouldn't get here: if CheckSkesks returns a
@@ -697,6 +1026,16 @@ impl<'c> DecryptionHelper for Helper<'c> {
             Err(err) => {
                 Err(err).context("Password prompt")
             }
+        };
+
+        if result.is_err() {
+            self.output(
+                Output::DecryptionFailed(DecryptionFailed {
+                    pkesks: pkesks.to_vec(),
+                    skesks: skesks.to_vec(),
+                }))?;
         }
+
+        result
     }
 }

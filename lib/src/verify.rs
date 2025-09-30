@@ -152,10 +152,12 @@
 //! ```
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashSet, btree_map::{BTreeMap, Entry}};
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use sequoia_openpgp::parse::buffered_reader;
 
@@ -180,6 +182,7 @@ use sequoia_wot::store::Store as _;
 
 use crate::Result;
 use crate::Sequoia;
+use crate::decrypt;
 use crate::inspect::Kind;
 
 const TRACE: bool = false;
@@ -189,6 +192,15 @@ pub trait Stream {
     /// Output from [`inline_signature`](Builder::inline_signature)
     /// and [`detached_signature`](Builder::detached_signature).
     fn output(&mut self, params: &Params, output: Output) -> Result<()>;
+}
+
+impl<T> Stream for Box<T>
+where
+    T: Stream + ?Sized
+{
+    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+        self.as_mut().output(params, output)
+    }
 }
 
 /// Collects the output in the specified vector.
@@ -237,6 +249,7 @@ pub struct Direct {
 /// signer's certificate using the web of trust, or the certificate is
 /// considered authenticated (see [`Builder::designated_signers`]).
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct Verified {
     /// The signature.
     pub sig: packet::Signature,
@@ -262,6 +275,7 @@ pub struct Verified {
 /// This is called `GoodChecksum`, because a signature whose signer
 /// cannot be authenticated is no better than a checksum.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct GoodChecksum {
     /// The signature.
     pub sig: packet::Signature,
@@ -286,6 +300,7 @@ pub struct GoodChecksum {
 /// A certificate that includes the alleged issuer's key is not
 /// available.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct MissingKey {
     /// The signature.
     pub sig: packet::Signature,
@@ -296,6 +311,7 @@ pub struct MissingKey {
 /// There is no valid binding signature at the time the signature was
 /// created under the given policy.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct UnboundKey {
     /// The signature.
     pub sig: packet::Signature,
@@ -311,6 +327,7 @@ pub struct UnboundKey {
 ///
 /// We have a key, but it is not alive, etc.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct BadKey {
     /// The signature.
     pub sig: packet::Signature,
@@ -329,6 +346,7 @@ pub struct BadKey {
 ///
 /// We have a valid key, but the signature isn't valid.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct BadSignature {
     /// The signature.
     pub sig: packet::Signature,
@@ -348,6 +366,7 @@ pub struct BadSignature {
 /// The signature is malformed.  This could be because it does not
 /// include a signature creation subpacket.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct MalformedSignature {
     /// The signature.
     pub sig: packet::Signature,
@@ -358,6 +377,7 @@ pub struct MalformedSignature {
 
 /// A signature that we failed to parse.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct UnknownSignature {
     /// The signature parsed into an [`Unknown`] packet.
     ///
@@ -373,6 +393,7 @@ pub struct UnknownSignature {
 /// This may happen if your application is using a newer version of
 /// `sequoia_openpgp` than your code is prepared for.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct Unknown {
     /// The unknown `VerificationResult` as an error.
     pub error: anyhow::Error,
@@ -380,6 +401,7 @@ pub struct Unknown {
 
 /// A signature's verification status.
 #[non_exhaustive]
+#[derive(Debug)]
 pub enum SignatureStatus {
     Verified(Verified),
     GoodChecksum(GoodChecksum),
@@ -483,6 +505,7 @@ impl SignatureStatus {
 /// The variants contain miscellaneous information about a signature.
 /// This could be displayed under more information or as warnings.
 #[non_exhaustive]
+#[derive(Debug)]
 pub enum SignatureInfo {
     /// The signer's certificate can't be authenticated, because it
     /// has no user IDs.
@@ -491,6 +514,7 @@ pub enum SignatureInfo {
 
 /// A signature.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct Signature {
     /// The signature's status.
     pub status: SignatureStatus,
@@ -550,6 +574,7 @@ impl Signature {
 ///
 /// See [`MessageLayer`].
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct SignatureLayer {
     pub sigs: Vec<Signature>,
 }
@@ -558,6 +583,7 @@ pub struct SignatureLayer {
 ///
 /// See [`MessageLayer`].
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct CompressionLayer {
     pub algo: CompressionAlgorithm,
 }
@@ -566,6 +592,7 @@ pub struct CompressionLayer {
 ///
 /// See [`MessageLayer`].
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct EncryptionLayer {
     pub sym_algo: SymmetricAlgorithm,
     pub aead_algo: Option<AEADAlgorithm>,
@@ -577,6 +604,7 @@ pub struct EncryptionLayer {
 /// optional encryption, signing, and compression layers freely
 /// combined on top.
 #[non_exhaustive]
+#[derive(Debug)]
 pub enum MessageLayer {
     Signature(SignatureLayer),
     Compression(CompressionLayer),
@@ -588,6 +616,7 @@ pub enum MessageLayer {
 /// This data structure contains information about an OpenPGP
 /// message's structure; it does not include the message's content.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct MessageStructure {
     pub layers: Vec<MessageLayer>,
 }
@@ -596,6 +625,7 @@ pub struct MessageStructure {
 ///
 /// This includes summary statistics.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct Report {
     /// Whether enough signatures could be verified.
     ///
@@ -648,6 +678,7 @@ pub struct Report {
 /// [`inline_signature`](Builder::inline_signature) and
 /// [`detached_signature`](Builder::detached_signature) emit.
 #[non_exhaustive]
+#[derive(Debug)]
 pub enum Output {
     MessageStructure(MessageStructure),
     Report(Report),
@@ -702,6 +733,8 @@ impl<'sequoia> Params<'sequoia> {
     pub fn designated_signers(&self) -> Option<&[Cert]> {
         self.designated_signers.as_deref()
     }
+
+    // If you add any methods here, add forwarders in decrypt::Params.
 }
 
 /// Verify signatures.
@@ -876,9 +909,14 @@ impl<'sequoia> Builder<'sequoia> {
             None
         };
 
+        let proxy: Rc<RefCell<Box<dyn VerifyDecryptStream>>>
+            = Rc::new(RefCell::new(Box::new(StreamProxy {
+                stream: Box::new(stream),
+            })));
+
         let mut helper = VerificationHelper::new(
             sequoia, signatures, designated_signers.clone());
-        helper.stream = Some((Box::new(stream), Cow::Borrowed(&self.params)));
+        helper.stream = Some((proxy, Cow::Borrowed(&self.params)));
         let helper = if let Some(ref mut dsig) = detached {
             let mut v = DetachedVerifierBuilder::from_reader(dsig)?
                 .with_policy(sequoia.policy(), Some(sequoia.time()), helper)?;
@@ -900,11 +938,45 @@ impl<'sequoia> Builder<'sequoia> {
     }
 }
 
-pub struct VerificationHelper<'c> {
+struct StreamProxy<'a> {
+    stream: Box<dyn Stream + 'a>,
+}
+
+impl Stream for StreamProxy<'_>
+{
+    fn output(&mut self, params: &Params, output: Output)
+        -> Result<()>
+    {
+        self.stream.output(params, output)
+    }
+}
+
+impl decrypt::Stream for StreamProxy<'_>
+{
+    fn output(&mut self, _params: &decrypt::Params, _output: decrypt::Output)
+        -> Result<()>
+    {
+        Ok(())
+    }
+}
+
+/// A wrapper trait so that we can have a `Box<dyn verify::Stream +
+/// decrypt::Stream>`.
+pub(crate) trait VerifyDecryptStream: Stream + decrypt::Stream {
+}
+
+/// Implement the wrapper for everything that implements
+/// verify::Stream and `Stream`.
+impl<T: ?Sized> VerifyDecryptStream for T where T: Stream + decrypt::Stream {
+}
+
+pub struct VerificationHelper<'c>
+{
     sequoia: &'c Sequoia,
     signatures: usize,
 
-    pub(crate) stream: Option<(Box<dyn Stream + 'c>, Cow<'c, Params<'c>>)>,
+    pub(crate) stream: Option<(Rc<RefCell<Box<dyn VerifyDecryptStream + 'c>>>,
+                               Cow<'c, Params<'c>>)>,
 
     /// Require signatures to be made by this set of certs.
     designated_signers: Option<Vec<Cert>>,
@@ -989,7 +1061,8 @@ impl<'c> VerificationHelper<'c> {
     }
 }
 
-impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
+impl<'c> stream::VerificationHelper for VerificationHelper<'c>
+{
     fn get_certs(&mut self, ids: &[openpgp::KeyHandle]) -> Result<Vec<Cert>> {
         let mut certs = BTreeMap::new();
 
@@ -1096,12 +1169,17 @@ impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
         let authenticated
             = self.authenticated_signatures >= self.signatures;
 
-        if let Some((stream, params)) = self.stream.as_mut() {
-            stream.output(&params,
+        if let Some((stream, params)) = self.stream.as_ref() {
+            use std::ops::DerefMut;
+
+            let mut stream = stream.borrow_mut();
+            let stream = stream.deref_mut();
+
+            stream.output(params,
                           Output::MessageStructure(message_structure))?;
 
             stream.output(
-                &params,
+                params,
                 Output::Report(Report {
                     authenticated,
                     authenticated_signatures: self.authenticated_signatures,
