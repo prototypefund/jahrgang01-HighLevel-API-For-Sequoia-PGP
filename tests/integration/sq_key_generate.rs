@@ -2,6 +2,7 @@ use std::time;
 
 use sequoia_openpgp as openpgp;
 use openpgp::Result;
+use openpgp::types::PublicKeyAlgorithm;
 
 use super::common;
 use super::common::UserIDArg;
@@ -85,6 +86,32 @@ fn sq_key_generate_with_password() -> Result<()> {
         let secret = key.key().optional_secret().unwrap();
         assert!(secret.is_encrypted());
         assert!(secret.clone().decrypt(key.key(), &password).is_ok());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn sq_key_generate_with_profiles() -> Result<()> {
+    let sq = common::Sq::new();
+
+    for (profile, algo) in [
+        ("draft-ietf-openpgp-pqc-12-v4-ed25519-mlkem768x25519", PublicKeyAlgorithm::Ed25519),
+        ("draft-ietf-openpgp-pqc-12-v6-ed25519-mlkem768x25519", PublicKeyAlgorithm::Ed25519),
+        ("draft-ietf-openpgp-pqc-12-v6-mldsa65-ed25519-mlkem768x25519", PublicKeyAlgorithm::MLDSA65_Ed25519),
+        ("draft-ietf-openpgp-pqc-12-v6-mldsa87-ed448-mlkem1024x448", PublicKeyAlgorithm::MLDSA87_Ed448),
+        ("draft-ietf-openpgp-pqc-12-v6-slhdsa128s", PublicKeyAlgorithm::SLHDSA128s),
+        ("draft-ietf-openpgp-pqc-12-v6-slhdsa128f", PublicKeyAlgorithm::SLHDSA128f),
+        ("draft-ietf-openpgp-pqc-12-v6-slhdsa256s", PublicKeyAlgorithm::SLHDSA256s),
+        ] {
+
+        let (cert, _, _) = sq.key_generate(
+            &["--profile", profile],
+            NO_USERIDS);
+
+        let vc = cert.with_policy(common::STANDARD_POLICY, None)?;
+
+        assert_eq!(vc.primary_key().key().pk_algo(), algo);
     }
 
     Ok(())

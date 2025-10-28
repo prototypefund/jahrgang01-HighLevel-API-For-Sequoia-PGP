@@ -98,14 +98,21 @@ pub enum Subcommands {
 }
 
 #[derive(ValueEnum, Clone, Debug, Default)]
+#[allow(non_camel_case_types)]
 pub enum CipherSuite {
     Rsa2k,
     Rsa3k,
     Rsa4k,
     #[default]
     Cv25519,
-    MLDSA65,
-    MLDSA87,
+
+    Ed25519_MLKEM768,
+    MLDSA65_Ed25519,
+    MLDSA87_Ed448,
+    SLHDSA128s,
+    SLHDSA128f,
+    SLHDSA256s,
+
 }
 
 impl CipherSuite {
@@ -117,8 +124,13 @@ impl CipherSuite {
             CipherSuite::Rsa3k => SqCipherSuite::RSA3k,
             CipherSuite::Rsa4k => SqCipherSuite::RSA4k,
             CipherSuite::Cv25519 => SqCipherSuite::Cv25519,
-            CipherSuite::MLDSA65 => SqCipherSuite::MLDSA65,
-            CipherSuite::MLDSA87 => SqCipherSuite::MLDSA87,
+
+            CipherSuite::Ed25519_MLKEM768 => SqCipherSuite::Ed25519_MLKEM768,
+            CipherSuite::MLDSA65_Ed25519 => SqCipherSuite::MLDSA65_Ed25519,
+            CipherSuite::MLDSA87_Ed448 => SqCipherSuite::MLDSA87_Ed448,
+            CipherSuite::SLHDSA128s => SqCipherSuite::SLHDSA128s,
+            CipherSuite::SLHDSA128f => SqCipherSuite::SLHDSA128f,
+            CipherSuite::SLHDSA256s => SqCipherSuite::SLHDSA256s,
         }
     }
 }
