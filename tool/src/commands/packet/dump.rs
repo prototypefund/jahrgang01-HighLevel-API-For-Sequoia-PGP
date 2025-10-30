@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, Read};
 
 use sequoia::openpgp;
@@ -612,7 +613,15 @@ impl<'a> PacketDumper<'a> {
         writeln!(output, "{}  Version: {}", i, k.version())?;
         writeln!(output, "{}  Creation time: {}", i,
                  k.creation_time().convert())?;
-        writeln!(output, "{}  Pk algo: {}", i, k.pk_algo())?;
+        let curve = match k.mpis() {
+            mpi::PublicKey::EdDSA { curve, .. }
+            | mpi::PublicKey::ECDSA { curve, .. }
+            | mpi::PublicKey::ECDH { curve, .. } => {
+                Cow::Owned(format!(" (curve: {})", curve))
+            }
+            _ => Cow::Borrowed(""),
+        };
+        writeln!(output, "{}  Pk algo: {}{}", i, k.pk_algo(), curve)?;
         if let Some(bits) = k.mpis().bits() {
             writeln!(output, "{}  Pk size: {} bits", i, bits)?;
         }
