@@ -721,6 +721,13 @@ impl<'sequoia> Builder<'sequoia, builder::DetachedSignature> {
             }
         }
 
+        // Force detached_signatures to be dropped before output.
+        // This way if output is a `PartFileWriter` referring to the
+        // same file, the file will not exist when `PartFileWriter`
+        // persists it.  This is only relevant on Windows where it is
+        // not possible to replace a file that is open.
+        drop(ppr);
+
         self.sign_(input, output, prompt, stream, true, sigs)
     }
 }

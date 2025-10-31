@@ -62,46 +62,44 @@ pub fn dispatch(sq: Sq, command: cli::sign::Command) -> Result<()> {
 
     if command.cleartext {
         signer.clear().sign(input, output, prompt, stream)
-    } else {
-        if append {
-            if let Some(detached) = detached {
-                let detached_signatures = if let Some(path) = detached.path() {
-                    Box::new(
-                        std::fs::File::open(path)
-                            .with_context(|| {
-                                format!("Failed to open {}", path.display())
-                            })?)
-                        as Box<dyn std::io::Read + Send + Sync>
-                } else {
-                    Box::new(std::io::stdin())
-                };
+    } else if append {
+        if let Some(detached) = detached {
+            let detached_signatures = if let Some(path) = detached.path() {
+                Box::new(
+                    std::fs::File::open(path)
+                        .with_context(|| {
+                            format!("Failed to open {}", path.display())
+                        })?)
+                    as Box<dyn std::io::Read + Send + Sync>
+            } else {
+                Box::new(std::io::stdin())
+            };
 
-                signer
-                    .detached()
-                    .hash_mode(command.mode)
-                    .ascii_armor(! binary)
-                    .append(input, detached_signatures, output, prompt, stream)
-            } else {
-                signer
-                    .inline()
-                    .hash_mode(command.mode)
-                    .ascii_armor(! binary)
-                    .append(input, output, prompt, stream)
-            }
+            signer
+                .detached()
+                .hash_mode(command.mode)
+                .ascii_armor(! binary)
+                .append(input, detached_signatures, output, prompt, stream)
         } else {
-            if detached.is_some() {
-                signer
-                    .detached()
-                    .hash_mode(command.mode)
-                    .ascii_armor(! binary)
-                    .sign(input, output, prompt, stream)
-            } else {
-                signer
-                    .inline()
-                    .hash_mode(command.mode)
-                    .ascii_armor(! binary)
-                    .sign(input, output, prompt, stream)
-            }
+            signer
+                .inline()
+                .hash_mode(command.mode)
+                .ascii_armor(! binary)
+                .append(input, output, prompt, stream)
+        }
+    } else {
+        if detached.is_some() {
+            signer
+                .detached()
+                .hash_mode(command.mode)
+                .ascii_armor(! binary)
+                .sign(input, output, prompt, stream)
+        } else {
+            signer
+                .inline()
+                .hash_mode(command.mode)
+                .ascii_armor(! binary)
+                .sign(input, output, prompt, stream)
         }
     }
 }
