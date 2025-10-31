@@ -1023,7 +1023,7 @@ impl<'sequoia> Builder<'sequoia, builder::InlineSignature> {
             }
         }
 
-        if let PacketParserResult::EOF(eof) = ppr {
+        if let PacketParserResult::EOF(ref eof) = ppr {
             if let Err(err) = eof.is_message() {
                 return Err(err.context("Malformed OpenPGP message"));
             }
@@ -1048,6 +1048,13 @@ impl<'sequoia> Builder<'sequoia, builder::InlineSignature> {
             &self.params,
             Output::Signed(output::Signed {
             }))?;
+
+        // Force input to be dropped before output.  This way if
+        // output is a `PartFileWriter` referring to the same file,
+        // the file will not exist when `PartFileWriter` persists it.
+        // This is primarily relevant on Windows where it is not
+        // possible to replace a file that is open.
+        drop(ppr);
 
         Ok(())
     }
