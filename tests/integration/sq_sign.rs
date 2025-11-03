@@ -369,6 +369,38 @@ fn sq_sign_detached() {
 }
 
 #[test]
+fn sq_sign_mldsa65_detached() {
+    let sq = Sq::new();
+    let tmp_dir = TempDir::new().unwrap();
+    let sig = tmp_dir.path().join("sig0");
+
+    // Sign detached.
+    sq.sign_detached(&[],
+                     artifact("keys/pqc_mldsa65.sk.pgp"),
+                     &artifact("messages/a-cypherpunks-manifesto.txt"),
+                     sig.as_path());
+
+    // Check that the content is sane.
+    let packets: Vec<Packet> =
+        PacketPile::from_file(&sig).unwrap().into_children().collect();
+    assert_eq!(packets.len(), 1);
+    if let Packet::Signature(ref sig) = packets[0] {
+        assert_eq!(sig.typ(), SignatureType::Binary);
+    } else {
+        panic!("expected signature");
+    }
+
+    let content = fs::read(&sig).unwrap();
+    assert!(&content[..].starts_with(b"-----BEGIN PGP SIGNATURE-----\n\n"));
+
+    // Verify detached.
+    sq.verify(&["--signer-file", &artifact_s("keys/pqc_mldsa65.pk.pgp")],
+              Verify::SignatureFile(sig),
+              &artifact("messages/a-cypherpunks-manifesto.txt"), None);
+}
+
+
+#[test]
 fn sq_sign_detached_append() {
     let sq = Sq::new();
     let tmp_dir = TempDir::new().unwrap();

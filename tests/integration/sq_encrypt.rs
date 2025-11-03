@@ -819,3 +819,30 @@ fn sq_encrypt_weak() -> Result<()>
 
     Ok(())
 }
+
+// Encrypt/decrypt using a certificate with PQC mldsa65
+#[test]
+fn sq_encrypt_pqc_mldsa65() -> Result<()> {
+    let sq = Sq::new();
+    let message = "Hello World";
+
+    let cert_path = sq.test_data()
+        .join("keys")
+        .join("pqc_mldsa65.sk.pgp");
+    sq.key_import(&cert_path);
+
+    let cert = Cert::from_file(&cert_path).expect("can read");
+    let fpr = &cert.fingerprint().to_string();
+
+    let crypted = sq.encrypt(&["--for", fpr], message.as_bytes());
+
+    assert!(&crypted[..].starts_with(b"-----BEGIN PGP MESSAGE-----\n\n"));
+
+    let decrypted = sq.decrypt(
+        &[ ],
+        &crypted);
+
+    assert_eq!(decrypted, message.as_bytes());
+
+    Ok(())
+}
