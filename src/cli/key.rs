@@ -105,6 +105,7 @@ pub enum CipherSuite {
     Rsa4k,
     #[default]
     Cv25519,
+    Ed25519_MLKEM768,
     MLDSA65_Ed25519,
     MLDSA87_Ed448,
 }
@@ -118,6 +119,7 @@ impl CipherSuite {
             CipherSuite::Rsa3k => SqCipherSuite::RSA3k,
             CipherSuite::Rsa4k => SqCipherSuite::RSA4k,
             CipherSuite::Cv25519 => SqCipherSuite::Cv25519,
+            CipherSuite::Ed25519_MLKEM768 => SqCipherSuite::Ed25519_MLKEM768,
             CipherSuite::MLDSA65_Ed25519 => SqCipherSuite::MLDSA65_Ed25519,
             CipherSuite::MLDSA87_Ed448 => SqCipherSuite::MLDSA87_Ed448,
         }
