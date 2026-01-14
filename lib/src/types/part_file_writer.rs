@@ -1,6 +1,7 @@
-/// Common file handling support.
+//! Common file handling support.
 
 use std::io;
+use std::io::Seek;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -20,6 +21,8 @@ use crate::Result;
 pub struct PartFileWriter {
     path: PathBuf,
     sink: Option<NamedTempFile>,
+    // If true, copy the temporary file instead of renaming it.
+    copy: bool,
 }
 
 impl io::Write for PartFileWriter {
@@ -73,14 +76,32 @@ impl PartFileWriter {
             },
         }
 
-        let sink = sink
+        // Try to create tempfile in parent, if that fails use the
+        // default OS location (mostly /tmp).
+        let mut copy = false;
+        let sink = match sink
             .prefix(file_name)
             .suffix(".part")
-            .tempfile_in(parent)?;
+            .tempfile_in(parent) {
+                Ok(s) => s,
+                Err(_) => {
+                    // It seems that we have limited possibilities in
+                    // `parent`, choose the default location for temp
+                    // files and use copy for persisting as it is less
+                    // invasive.  This also catches the case where we
+                    // crossed filesystem boundaries.
+                    copy = true;
+                    sink
+                        .prefix(file_name)
+                        .suffix(".part")
+                        .tempfile()?
+                },
+            };
 
         Ok(PartFileWriter {
             path,
             sink: Some(sink),
+            copy,
         })
     }
 
@@ -92,9 +113,17 @@ impl PartFileWriter {
     }
 
     /// Persists the file under its final name.
-    pub fn persist(&mut self) -> Result<()> {
-        if let Some(file) = self.sink.take() {
-            file.persist(&self.path)?;
+    pub fn persist(&mut self) -> io::Result<()> {
+        if let Some(mut file) = self.sink.take() {
+            if self.copy {
+                file.rewind()?;
+
+                let mut target = std::fs::File::create(&self.path)?;
+
+                std::io::copy(&mut file, &mut target)?;
+            } else {
+                file.persist(&self.path)?;
+            }
         }
         Ok(())
     }

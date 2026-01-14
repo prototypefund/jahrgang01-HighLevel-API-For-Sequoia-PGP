@@ -1,7 +1,9 @@
 use std::time;
 
 use sequoia::openpgp;
+use openpgp::Cert;
 use openpgp::Result;
+use openpgp::parse::Parse;
 
 use super::common;
 use super::common::UserIDArg;
@@ -86,6 +88,68 @@ fn sq_key_generate_with_password() -> Result<()> {
         assert!(secret.is_encrypted());
         assert!(secret.clone().decrypt(key.key(), &password).is_ok());
     }
+
+    Ok(())
+}
+
+// Make sure we can write to /dev/null.
+#[cfg(unix)]
+#[test]
+fn sq_key_generate_dev_null() -> Result<()> {
+    let sq = common::Sq::new();
+
+    let cert_file = sq.scratch_file("cert");
+
+    let mut cmd = sq.command();
+    cmd.args([
+        "key", "generate", "--own-key", "--no-userids",
+        "--without-password",
+        "--output", &cert_file.display().to_string(),
+        "--rev-cert", "/dev/null",
+    ]);
+    sq.run(cmd, true);
+
+    let _cert = Cert::from_file(cert_file).expect("Have a cert");
+
+    Ok(())
+}
+
+// Make sure we can overwrite a file in a directory that is not
+// writable.
+#[cfg(unix)]
+#[test]
+fn sq_key_generate_overwrite() -> Result<()> {
+    let sq = common::Sq::new();
+
+    let dir = sq.scratch_dir();
+    let cert_file = dir.join("cert.pgp");
+    std::fs::write(&cert_file, "foo").expect("can write");
+
+    // Remove the write bit.
+    let metadata = std::fs::metadata(&dir).expect("can stat");
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&dir, permissions)
+        .expect("can chmod");
+
+    // Make sure we can still write to the existing file, but we can't
+    // create new files.
+    std::fs::write(&cert_file, "foo").expect("can write");
+    std::fs::write(dir.join("other"), "foo").expect_err("can't create");
+
+    // Now overwrite cert.pgp.
+    let mut cmd = sq.command();
+    cmd.args([
+        "key", "generate",
+        "--overwrite",
+        "--own-key", "--no-userids",
+        "--without-password",
+        "--output", &cert_file.display().to_string(),
+        "--rev-cert", "/dev/null",
+    ]);
+    sq.run(cmd, true);
+
+    let _cert = Cert::from_file(cert_file).expect("Have a cert");
 
     Ok(())
 }
