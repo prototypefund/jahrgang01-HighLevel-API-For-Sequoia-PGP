@@ -36,7 +36,10 @@ WORKDIR /home/builder/sequoia/tool
 #
 # the `build-release` target is used instead of the default because
 # `install` calls it after anyways
-RUN CARGO_TARGET_DIR=/tmp/target ASSET_OUT_DIR=/tmp/target/assets cargo build --manifest-path /home/builder/sequoia/tool/Cargo.toml -p sequoia-sq --release && \
+RUN CARGO_TARGET_DIR=/tmp/target ASSET_OUT_DIR=/tmp/target/assets \
+      cargo build \
+        -p sequoia-sq \
+        --release && \
     install --strip -D --target-directory /opt/usr/local/bin \
                   /tmp/target/release/sq
 
