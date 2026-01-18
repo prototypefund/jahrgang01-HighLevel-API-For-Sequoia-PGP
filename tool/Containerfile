@@ -32,6 +32,10 @@ COPY --chown=builder:builder . /home/builder/sequoia
 USER builder
 WORKDIR /home/builder/sequoia/tool
 
+RUN echo "listing $PWD" && \
+    ls -alh && \
+    echo "listing /home/builder/sequoia" && \
+    ls -alh /home/builder/sequoia
 # retry build because cargo sometimes segfaults during download (#918854)
 #
 # the `build-release` target is used instead of the default because
