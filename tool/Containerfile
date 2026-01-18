@@ -30,7 +30,7 @@ COPY --chown=builder:builder . /home/builder/sequoia
 
 # switch to the sandbox user
 USER builder
-WORKDIR /home/builder/sequoia
+WORKDIR /home/builder/sequoia/tool
 
 # retry build because cargo sometimes segfaults during download (#918854)
 #
