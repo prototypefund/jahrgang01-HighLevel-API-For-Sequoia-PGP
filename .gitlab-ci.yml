@@ -26,7 +26,6 @@ docker-build-push:
   before_script:
     - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY --username gitlab-ci-token --password-stdin
   script:
-    - cd tool
     - >
       docker build
       --no-cache
