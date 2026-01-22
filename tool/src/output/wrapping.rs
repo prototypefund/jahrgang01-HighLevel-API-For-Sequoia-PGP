@@ -12,14 +12,12 @@ pub const NBSP: char = '\u{00A0}';
 /// Hint: Use `weprintln!(..)` instead of invoking this function
 /// directly.
 ///
-/// Like [`eprintln!`], panics if writing to the stream fails.
-///
-///   [`eprintln!`]: https://doc.rust-lang.org/stable/std/macro.eprintln.html
+/// Terminates process with error code 1 if writing to the stream fails.
 pub fn wwriteln(stream: &mut dyn Write, msg: fmt::Arguments) {
     let m = format!("{}", msg);
     for l in textwrap::wrap(&m, options()) {
-        if let Err(err) = writeln!(stream, "{}", l) {
-            panic!("Writing to output: {}", err);
+        if writeln!(stream, "{}", l).is_err() {
+            std::process::exit(1);
         }
     }
 }
@@ -31,9 +29,7 @@ pub fn wwriteln(stream: &mut dyn Write, msg: fmt::Arguments) {
 /// `weprintln!(initial_indent="...", subsequent_indent="...", ..)`
 /// instead of invoking this function directly.
 ///
-/// Like [`eprintln!`], panics if writing to the stream fails.
-///
-///   [`eprintln!`]: https://doc.rust-lang.org/stable/std/macro.eprintln.html
+/// Terminates process with error code 1 if writing to the stream fails.
 pub fn iwwriteln(stream: &mut dyn Write,
                  initial_indent: &str,
                  subsequent_indent: &str,
@@ -43,8 +39,8 @@ pub fn iwwriteln(stream: &mut dyn Write,
                             options()
                             .initial_indent(initial_indent)
                             .subsequent_indent(subsequent_indent)) {
-        if let Err(err) = writeln!(stream, "{}", l) {
-            panic!("Writing to output: {}", err);
+        if writeln!(stream, "{}", l).is_err() {
+            std::process::exit(1);
         }
     }
 }

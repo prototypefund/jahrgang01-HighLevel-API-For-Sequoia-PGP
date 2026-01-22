@@ -15,15 +15,14 @@ macro_rules! platform {
 
 /// Like `writeln!`, but nicely wraps lines.
 ///
-/// Unlike `writeln` and like `eprintln` panics if it can't write to
-/// the specified stream.
+/// Terminates process with error code 1 if writing to the stream fails.
 macro_rules! wwriteln {
     {
         stream=$stream: expr
     } => {{
         let stream: &mut dyn std::io::Write = $stream;
-        if let Err(err) = writeln!(stream) {
-            panic!("Error writing to output stream: {}", err);
+        if writeln!(stream).is_err() {
+            std::process::exit(1);
         }
     }};
 
