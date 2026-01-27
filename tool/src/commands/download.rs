@@ -38,6 +38,7 @@ use sequoia::types::Query;
 use sequoia::types::TrustAmount;
 use sequoia::types::TrustThreshold;
 
+use crate::cli::types::cert_designator::CertDesignator;
 use crate::Result;
 use crate::Sq;
 use crate::cli::download;
@@ -185,6 +186,15 @@ pub fn dispatch(sq: Sq, c: download::Command)
     let signatures = c.signatures;
     let signers =
         sq.resolve_certs_or_fail(&c.signers, TrustThreshold::Full)?;
+    let self_auth_designators = c.signers.iter()
+        .filter_map(|s| match s {
+            CertDesignator::Cert(_) => Some(s.clone()),
+            _ => None,
+        })
+        .collect::<Vec<CertDesignator>>();
+    let self_auth_signers =
+        sq.resolve_certs_or_fail(&self_auth_designators.into(), TrustThreshold::YOLO)?;
+
     let output = c.output;
 
     if ! sq.quiet() && ! sq.batch {
@@ -390,6 +400,25 @@ pub fn dispatch(sq: Sq, c: download::Command)
                                             cert.fingerprint());
                                     })
                                 }
+                            } else if let Some(cert) =
+                                self_auth_signers.iter().find(|c| {
+                                    c.key_handle().aliases(&issuer)
+                                })
+                            {
+                                if seen.contains_key(&cert.fingerprint()) {
+                                    // Already saw that certificate.
+                                    continue;
+                                }
+
+                                authenticated = true;
+
+                                if let Some(pb) = progress_bar.upgrade() {
+                                    pb.suspend(|| {
+                                        weprintln!(
+                                            "Alleged signer {} is good listed.",
+                                            cert.fingerprint());
+                                    })
+                                }
                             } else if let Ok(cert)
                                 = sq.lookup_one(issuer,
                                                 Some(KeyFlags::signing()),
@@ -401,41 +430,52 @@ pub fn dispatch(sq: Sq, c: download::Command)
                                 }
 
                                 let mut auth = || {
-                                    let mut authenticate = sq.sequoia.list_builder(
-                                        vec![
-                                            Query::for_key_handle(
-                                                None, cert.key_handle())
-                                        ]);
-                                    let authenticate = authenticate
-                                        .gossip(false)
-                                        .unusable(false)
-                                        .certification_network(false)
-                                        .trust_amount(TrustAmount::Full)
-                                        .report(true);
 
-                                    let stderr = &mut std::io::stderr();
+                                    // Check self authenticated certificates
+                                    // first.
+                                    for self_auth_signer in &self_auth_signers {
+                                        if cert.key_handle().aliases(&self_auth_signer.key_handle()) {
+                                            authenticated = true;
+                                        }
+                                    }
 
-                                    let stream = crate::common::pki::output::list::Stream::new(
-                                        &sq, authenticate.params(),
-                                        ListContext::Download,
-                                        true, stderr);
+                                    if !authenticated {
+                                        let mut authenticate = sq.sequoia.list_builder(
+                                            vec![
+                                                Query::for_key_handle(
+                                                    None, cert.key_handle())
+                                            ]);
+                                        let authenticate = authenticate
+                                            .gossip(false)
+                                            .unusable(false)
+                                            .certification_network(false)
+                                            .trust_amount(TrustAmount::Full)
+                                            .report(true);
 
-                                    if let Err(err) = authenticate
-                                        .execute_stream(stream)
-                                    {
-                                        weprintln!("Can't authenticate the \
-                                                    alleged signer:");
-                                        let _ = ui::emit_cert(
-                                            &mut io::stderr(),
-                                            sq, &cert);
+                                        let stderr = &mut std::io::stderr();
 
-                                        weprintln!(
-                                            initial_indent = " - ",
-                                            "{}",
-                                            crate::one_line_error_chain(err));
-                                        weprintln!();
-                                    } else {
-                                        authenticated = true;
+                                        let stream = crate::common::pki::output::list::Stream::new(
+                                            &sq, authenticate.params(),
+                                            ListContext::Download,
+                                            true, stderr);
+
+                                        if let Err(err) = authenticate
+                                            .execute_stream(stream)
+                                        {
+                                            weprintln!("Can't authenticate the \
+                                                        alleged signer:");
+                                            let _ = ui::emit_cert(
+                                                &mut io::stderr(),
+                                                sq, &cert);
+
+                                            weprintln!(
+                                                initial_indent = " - ",
+                                                "{}",
+                                                crate::one_line_error_chain(err));
+                                            weprintln!();
+                                        } else {
+                                            authenticated = true;
+                                        }
                                     }
                                 };
 
