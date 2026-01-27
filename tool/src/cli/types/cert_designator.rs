@@ -338,7 +338,7 @@ impl AdditionalDocs for CertifierDoc {
 }
 
 /// A certificate designator.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CertDesignator {
     /// Reads certificates from stdin.
     ///
@@ -562,6 +562,18 @@ impl From<&KeyHandle> for CertDesignators<CertArg, NoPrefix, NoOptions, NoDoc> {
         kh.clone().into()
     }
 }
+
+impl From<Vec<CertDesignator>> for CertDesignators<CertArg, NoPrefix, NoOptions, NoDoc> {
+    fn from(designator_list: Vec<CertDesignator>) -> Self {
+        Self {
+            designators: designator_list,
+            with_passwords: 0,
+            with_password_files: vec![],
+            arguments: std::marker::PhantomData,
+        }
+    }
+}
+
 
 impl<Arguments, Prefix, Options, Doc> CertDesignators<Arguments, Prefix, Options, Doc> {
     /// Like `Vec::push`.
