@@ -184,16 +184,28 @@ pub fn dispatch(sq: Sq, c: download::Command)
     let url = c.url;
     let signature_url = c.detached;
     let signatures = c.signatures;
+
+    // We cannot use partition(), as it requires CertDesignator to implement
+    // `std::marker::Copy`.
+    let (signer_designators, self_auth_designators): (Vec<CertDesignator>, Vec<CertDesignator>) = {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+
+        for signer in &c.signers.designators {
+            match signer {
+                CertDesignator::Cert(_) => right.push(signer.clone()),
+                _ => left.push(signer.clone()),
+            }
+        }
+        (left, right)
+    };
+
     let signers =
-        sq.resolve_certs_or_fail(&c.signers, TrustThreshold::Full)?;
-    let self_auth_designators = c.signers.iter()
-        .filter_map(|s| match s {
-            CertDesignator::Cert(_) => Some(s.clone()),
-            _ => None,
-        })
-        .collect::<Vec<CertDesignator>>();
+        sq.resolve_certs_or_fail(&signer_designators.into(), TrustThreshold::Full)?;
     let self_auth_signers =
         sq.resolve_certs_or_fail(&self_auth_designators.into(), TrustThreshold::YOLO)?;
+    let mut all_signers = signers.clone();
+    all_signers.extend_from_slice(&self_auth_signers.clone()[..]);
 
     let output = c.output;
 
@@ -384,26 +396,9 @@ pub fn dispatch(sq: Sq, c: download::Command)
                     for sig in signatures.iter() {
                         for issuer in sig.get_issuers() {
                             if let Some(cert)
-                                = signers.iter().find(|c| c.key_handle().aliases(&issuer))
-                            {
-                                if seen.contains_key(&cert.fingerprint()) {
-                                    // Already saw that certificate.
-                                    continue;
-                                }
-
-                                authenticated = true;
-
-                                if let Some(pb) = progress_bar.upgrade() {
-                                    pb.suspend(|| {
-                                        weprintln!(
-                                            "Alleged signer {} is good listed.",
-                                            cert.fingerprint());
-                                    })
-                                }
-                            } else if let Some(cert) =
-                                self_auth_signers.iter().find(|c| {
-                                    c.key_handle().aliases(&issuer)
-                                })
+                                = signers.iter()
+                                .chain(self_auth_signers.iter())
+                                .find(|c| c.key_handle().aliases(&issuer))
                             {
                                 if seen.contains_key(&cert.fingerprint()) {
                                     // Already saw that certificate.
@@ -436,46 +431,45 @@ pub fn dispatch(sq: Sq, c: download::Command)
                                     for self_auth_signer in &self_auth_signers {
                                         if cert.key_handle().aliases(&self_auth_signer.key_handle()) {
                                             authenticated = true;
+                                            return;
                                         }
                                     }
 
-                                    if !authenticated {
-                                        let mut authenticate = sq.sequoia.list_builder(
-                                            vec![
-                                                Query::for_key_handle(
-                                                    None, cert.key_handle())
-                                            ]);
-                                        let authenticate = authenticate
-                                            .gossip(false)
-                                            .unusable(false)
-                                            .certification_network(false)
-                                            .trust_amount(TrustAmount::Full)
-                                            .report(true);
+                                    let mut authenticate = sq.sequoia.list_builder(
+                                        vec![
+                                            Query::for_key_handle(
+                                                None, cert.key_handle())
+                                        ]);
+                                    let authenticate = authenticate
+                                        .gossip(false)
+                                        .unusable(false)
+                                        .certification_network(false)
+                                        .trust_amount(TrustAmount::Full)
+                                        .report(true);
 
-                                        let stderr = &mut std::io::stderr();
+                                    let stderr = &mut std::io::stderr();
 
-                                        let stream = crate::common::pki::output::list::Stream::new(
-                                            &sq, authenticate.params(),
-                                            ListContext::Download,
-                                            true, stderr);
+                                    let stream = crate::common::pki::output::list::Stream::new(
+                                        &sq, authenticate.params(),
+                                        ListContext::Download,
+                                        true, stderr);
 
-                                        if let Err(err) = authenticate
-                                            .execute_stream(stream)
-                                        {
-                                            weprintln!("Can't authenticate the \
-                                                        alleged signer:");
-                                            let _ = ui::emit_cert(
-                                                &mut io::stderr(),
-                                                sq, &cert);
+                                    if let Err(err) = authenticate
+                                        .execute_stream(stream)
+                                    {
+                                        weprintln!("Can't authenticate the \
+                                                    alleged signer:");
+                                        let _ = ui::emit_cert(
+                                            &mut io::stderr(),
+                                            sq, &cert);
 
-                                            weprintln!(
-                                                initial_indent = " - ",
-                                                "{}",
-                                                crate::one_line_error_chain(err));
-                                            weprintln!();
-                                        } else {
-                                            authenticated = true;
-                                        }
+                                        weprintln!(
+                                            initial_indent = " - ",
+                                            "{}",
+                                            crate::one_line_error_chain(err));
+                                        weprintln!();
+                                    } else {
+                                        authenticated = true;
                                     }
                                 };
 
@@ -640,8 +634,8 @@ pub fn dispatch(sq: Sq, c: download::Command)
     verifier.detached_args(None, data_file.path());
 
     verifier.signatures(signatures);
-    if ! signers.is_empty() {
-        verifier.designated_signers(signers);
+    if ! all_signers.is_empty() {
+        verifier.designated_signers(all_signers);
     }
 
     let stream = Stream::new(&sq, VerifyContext::Download);
