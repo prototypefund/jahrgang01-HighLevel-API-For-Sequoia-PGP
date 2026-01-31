@@ -33,6 +33,7 @@ use crate::cli::{
 };
 use crate::common::key::certify_generated;
 use crate::common::password::CheckNewPassword;
+use crate::output::pki::certify::Stream;
 
 pub fn generate(
     sq: Sq,
@@ -311,6 +312,21 @@ pub fn generate(
 
                 let prompt = password::Prompt::new(&sq, true);
 
+                let userids = command.userid
+                    .into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<_>>();
+
+                let mut output = std::io::stderr();
+                let stream = Stream::new(
+                    &sq,
+                    &cert,
+                    &userids,
+                    true, // user supplied user IDs.
+                    FULLY_TRUSTED,
+                    None, // Output file.
+                    &mut output);
+
                 if command.own_key && have_userids {
                     // Mark all user IDs as authenticated, and mark
                     // the key as a trusted introducer.
@@ -324,11 +340,11 @@ pub fn generate(
                         .certify(
                             &trust_root,
                             &cert,
-                            &command.userid.into_iter().map(Into::into)
-                                .collect::<Vec<_>>(),
-                            None, // Output.
-                            &mut std::io::stderr(),
-                            prompt)?;
+                            &userids,
+                            stream,
+                            prompt,
+                            None, // Output file.
+                        )?;
                 } else if command.shared_key && have_userids {
                     // Mark all user IDs as authenticated.
                     sq.sequoia.pki_certify()
@@ -342,11 +358,11 @@ pub fn generate(
                         .certify(
                             &trust_root,
                             &cert,
-                            &command.userid.into_iter().map(Into::into)
-                                .collect::<Vec<_>>(),
-                            None, // Output.
-                            &mut std::io::stderr(),
-                            prompt)?;
+                            &userids,
+                            stream,
+                            prompt,
+                            None, // Output file.
+                        )?;
                 }
             }
         }

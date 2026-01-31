@@ -48,6 +48,7 @@ use crate::common::password;
 use crate::common::pki::list::summarize_certification;
 use crate::common::pki::replay::replay;
 use crate::common::ui;
+use crate::output::pki::certify::Stream;
 
 pub fn dispatch(
     sq: Sq,
@@ -544,6 +545,21 @@ pub fn dispatch(
                     }
                 }
 
+                let userids = userids
+                    .into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<_>>();
+
+                let mut output = std::io::stderr();
+                let stream = Stream::new(
+                    &sq,
+                    &cert,
+                    &userids,
+                    true, // user supplied user IDs.
+                    FULLY_TRUSTED,
+                    None, // Output file.
+                    &mut output);
+
                 let prompt = password::Prompt::new(&sq, true);
 
                 // If the user provided `--own-key` or `--shared-key`,
@@ -564,11 +580,11 @@ pub fn dispatch(
                         .certify(
                             &trust_root,
                             &cert,
-                            &userids.into_iter().map(Into::into)
-                                .collect::<Vec<_>>(),
+                            &userids,
+                            stream,
+                            prompt,
                             None, // Output.
-                            o,
-                            prompt)?;
+                        )?;
                 } else if command.shared_key && have_userids {
                     // Mark all user IDs as authenticated.
                     sq.sequoia.pki_certify()
@@ -582,11 +598,11 @@ pub fn dispatch(
                         .certify(
                             &trust_root,
                             &cert,
-                            &userids.into_iter().map(Into::into)
-                                .collect::<Vec<_>>(),
+                            &userids,
+                            stream,
+                            prompt,
                             None, // Output.
-                            o,
-                            prompt)?;
+                        )?;
                 }
 
                 // And save any updates.
