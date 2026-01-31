@@ -54,6 +54,8 @@ pub fn add(sq: Sq, mut c: add::Command)
 
     let prompt = password::Prompt::new(&sq, true);
 
+    // XXX: Skip revoked user IDs.
+
     sq.sequoia.pki_certify()
         // Always recreate.
         .recreate(true)
