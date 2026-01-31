@@ -1,8 +1,8 @@
-use std::sync::Arc;
 use std::ops::Deref;
-use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 
@@ -14,8 +14,10 @@ use wot::FULLY_TRUSTED;
 
 use sequoia_openpgp as openpgp;
 use openpgp::Cert;
+use openpgp::Fingerprint;
 use openpgp::Result;
 use openpgp::packet::prelude::*;
+use openpgp::packet::signature::SignatureFields;
 use openpgp::packet::signature::subpacket::NotationData;
 use openpgp::packet::signature::subpacket::NotationDataFlags;
 use openpgp::serialize::Serialize;
@@ -27,6 +29,7 @@ use cert_store::StoreUpdate;
 use cert_store::store::UserIDQueryParams;
 
 use crate::Sequoia;
+use crate::clone_anyhow;
 use crate::config::Expiration;
 use crate::consts::SECONDS_IN_YEAR;
 use crate::prompt;
@@ -141,7 +144,7 @@ impl CertificationDiff {
     /// Computes the difference between a certification and a
     /// signature builder.
     pub fn for_builder(old: &Signature,
-                       new: &SignatureBuilder, new_ct: SystemTime)
+                       new: &SignatureFields, new_ct: SystemTime)
         -> Self
     {
         let a_expiration = old.signature_expiration_time();
@@ -201,6 +204,15 @@ impl CertificationDiff {
             notations,
             exportable,
         }
+    }
+
+    /// Computes the difference between an old certification and a new
+    /// certification.
+    pub fn diff(old: &Signature, new: &Signature)
+        -> Self
+    {
+        Self::for_builder(old, &*new,
+                          new.signature_creation_time().unwrap_or(UNIX_EPOCH))
     }
 
     /// Dumps the diff to the specified writer.
@@ -293,6 +305,234 @@ impl CertificationDiff {
                       a_exportable, b_exportable);
         }
     }
+}
+
+/// The trait for collecting output.
+pub trait Stream {
+    /// Output from [`pki_certify`](Builder::certify).
+    fn output(&mut self, params: &Params, output: Output) -> Result<()>;
+}
+
+impl<T> Stream for Box<T>
+where
+    T: Stream + ?Sized
+{
+    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+        AsMut::as_mut(self).output(params, output)
+    }
+}
+
+impl<T> Stream for &mut T
+where
+    T: Stream + ?Sized
+{
+    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+        (*self).output(params, output)
+    }
+}
+
+/// Collects the output in the specified vector.
+impl Stream for &mut Vec<Output> {
+    fn output(&mut self, _params: &Params, output: Output) -> Result<()> {
+        self.push(output);
+        Ok(())
+    }
+}
+
+/// Discards the output.
+impl Stream for () {
+    fn output(&mut self, _params: &Params, _output: Output) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Data structures related to [`Error`].
+///
+/// The errors are divided into categories, and the categories contain
+/// more precise errors.  In this way, if you match on a category, and
+/// a new error is added you can still react.
+pub mod error {
+    use super::*;
+
+    /// A system-related (as opposed to a certification-related)
+    /// error.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug)]
+    pub enum SystemError {
+    }
+
+    /// The certifier is the same as the certificate to certify.
+    ///
+    /// To create a third-party certifications, the certifier must be
+    /// different from the certificate being certified.
+    #[derive(thiserror::Error, Debug)]
+    #[error("The certifier is the same as the certificate to certify")]
+    pub struct CertifierSameAsCertificate {
+    }
+
+    /// A regular expression was used with a certification with a
+    /// trust depth of 0.
+    #[derive(thiserror::Error, Debug)]
+    #[error("A regex constraint only makes sense \
+             if the trust depth is greater than 0")]
+    pub struct NoRegularExpressions {
+    }
+
+    /// The certificate or the user ID is revoked and can't be
+    /// certified.
+    #[derive(thiserror::Error, Debug)]
+    #[error("Can't certify {} for {}, it's revoked",
+            .fingerprint, Safe(.userid))]
+    pub struct Revoked {
+        pub fingerprint: Fingerprint,
+        pub userid: UserID,
+        /// A reason for revocation.
+        pub revocation: Signature,
+    }
+
+    #[derive(thiserror::Error, Debug)]
+    #[error(transparent)]
+    pub struct OtherCertificationError {
+        #[from]
+        error: anyhow::Error,
+    }
+
+    /// An error related to making the certification.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug)]
+    pub enum CertificationError {
+        #[error(transparent)]
+        CertifierSameAsCertificate(#[from] CertifierSameAsCertificate),
+        #[error(transparent)]
+        NoRegularExpressions(#[from] NoRegularExpressions),
+        #[error(transparent)]
+        Other(#[from] OtherCertificationError),
+    }
+
+    /// The caller attempted to create a retraction, but there is
+    /// nothing to retract.
+    #[derive(thiserror::Error, Debug)]
+    #[error("You never certified {} for {}, there is nothing to retract.",
+            .fingerprint, Safe(.userid))]
+    pub struct NothingToRetract {
+        fingerprint: Fingerprint,
+        userid: UserID,
+    }
+
+    /// The binding was previous certified.
+    #[derive(thiserror::Error, Debug)]
+    #[error("{}, {} is already certified with the same parameters",
+            .fingerprint, Safe(.userid))]
+    pub struct PreviouslyCertified {
+        fingerprint: Fingerprint,
+        userid: UserID,
+    }
+
+    /// Reasons for skipping a certification.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug)]
+    pub enum CertificationSkippedReason {
+        #[error(transparent)]
+        NothingToRetract(#[from] NothingToRetract),
+        #[error(transparent)]
+        PreviouslyCertified(#[from] PreviouslyCertified),
+    }
+}
+
+/// Errors related to making certifications.
+///
+/// Errors are divided into categories and each category contains more
+/// precise errors.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub enum Error {
+    /// A system-related error.
+    ///
+    /// This is contrast to the other errors, which are related to a
+    /// specific key or certificate.
+    #[error(transparent)]
+    SystemError(#[from] error::SystemError),
+
+    /// Errors related to the certification.
+    #[error(transparent)]
+    CertificationError(#[from] error::CertificationError),
+}
+
+/// Data structures related to [`Output`].
+pub mod output {
+    use super::*;
+
+    /// We certified the specified binding.
+    ///
+    /// Note: the certification will only be written out (to the file
+    /// or to the certificate store) at the end of the function.  Thus
+    /// if a later certification fails, this certification may not
+    /// actually be written out.
+    #[non_exhaustive]
+    #[derive(Debug)]
+    pub struct Certified {
+        pub cert: Cert,
+        pub userid: UserID,
+        pub certification: Signature,
+
+        /// The certification of this binding.
+        ///
+        /// 0 is the primary certification, 1 is the first additional
+        /// certification, etc.
+        pub index: usize,
+    }
+
+    /// We didn't certify a binding, because it was unnecessary.
+    ///
+    /// This is emitted if the certification is the same as the active
+    /// certification, if the certification is a retraction, but there
+    /// is nothing to retract.
+    #[non_exhaustive]
+    #[derive(Debug)]
+    pub struct CertificationSkipped {
+        pub cert: Cert,
+        pub userid: UserID,
+        pub reason: error::CertificationError,
+    }
+
+    /// We failed to certify the specified binding.
+    ///
+    /// `error` contains the reason.
+    #[non_exhaustive]
+    #[derive(Debug)]
+    pub struct CertificationFailed {
+        pub cert: Cert,
+        pub userid: UserID,
+        pub error: error::CertificationError,
+    }
+
+    /// A report about the operation.
+    ///
+    /// This is emitted once after attempting to create the
+    /// certifications.
+    #[non_exhaustive]
+    #[derive(Debug)]
+    pub struct Report {
+    }
+}
+
+/// The variants of this enum are the different types of output that
+/// [`pki_certify`](Builder::certify) emits.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Output {
+    /// Emitted after any certifications have been created and either
+    /// exported or imported to the certificate store.
+    Certified(output::Certified),
+
+    /// Emitted when the certifcation failed.
+    CertificationFailed(output::CertificationFailed),
+
+    /// Emitted at the end.
+    ///
+    /// This is always emitted whether anything is imported or not.
+    Report(output::Report),
 }
 
 impl Sequoia {
@@ -974,16 +1214,39 @@ impl<'sequoia> Builder<'sequoia>
     /// If the trust amount is 0, the operation is interpreted as a
     /// retraction of any prior certifications by the certifier over
     /// the bindings.
-    pub fn certify<P>(&self,
-                      certifier: &Cert,
-                      cert: &Cert,
-                      userids: &[UserID],
-                      output: Option<(Option<&Path>, &mut dyn std::io::Write)>,
-                      o: &mut dyn std::io::Write,
-                      prompt: P)
+    pub fn certify<'a, S, P>(&self,
+                             certifier: &Cert,
+                             cert: &Cert,
+                             userids: &[UserID],
+                             stream: S,
+                             prompt: P)
         -> Result<()>
     where
-        P: prompt::Prompt
+        S: Stream + 'a,
+        P: prompt::Prompt,
+    {
+        let mut stream = Box::new(stream) as Box<dyn Stream>;
+        let mut prompt = Box::new(prompt) as Box<dyn prompt::Prompt>;
+
+        let result
+            = self.certify_(certifier, cert, userids, &mut stream, &mut prompt);
+
+        // Unconditionally emit the report.
+        stream.output(
+            self.params(),
+            Output::Report(output::Report {
+            }))?;
+
+        result
+    }
+
+    pub fn certify_<'a>(&self,
+                        certifier: &Cert,
+                        cert: &Cert,
+                        userids: &[UserID],
+                        stream: &mut Box<dyn Stream + 'a>,
+                        prompt: &mut Box<dyn prompt::Prompt + 'a>)
+        -> Result<()>
     {
         let &Builder {
             params: Params {
@@ -1005,32 +1268,14 @@ impl<'sequoia> Builder<'sequoia>
 
         assert!(userids.len() > 0);
 
-        let unless_quiet = if sequoia.config.quiet() {
-            &mut std::io::sink()
-        } else {
-            o
-        };
-
-
         if certifier.fingerprint() == cert.fingerprint() {
-            sequoia.hint(
-                format_args!("\
-                    The certificate to certify is the same as the certificate being certified. \
-                    If you are trying to add a user ID, try:"))
-            .sq().arg("key").arg("userid").arg("add")
-            .arg_value("--cert", cert.fingerprint())
-            .arg_value("--userid", &userids[0])
-            .done();
-
-        return Err(
-            anyhow::format_err!("\
-The certifier is the same as the certificate to certify."));
+            return Err(Error::Certificationerror::CertifierSameAsCertificate {
+            });
         }
 
         if trust_depth == 0 && !regular_expressions.is_empty() {
-            return Err(
-                anyhow::format_err!("A regex constraint only makes sense \
-                                     if the trust depth is greater than 0"));
+            return Err(error::NoRegularExpressions {
+            });
         }
 
         // Get the signer to certify with.
@@ -1156,76 +1401,60 @@ The certifier is the same as the certificate to certify."));
                                 .any(|issuer| issuer.aliases(&certifier.key_handle()))
                         })
                         {
-                            emit_cert_userid(unless_quiet, cert, userid)?;
-                            wwriteln!(stream = unless_quiet, initial_indent = "   - ",
-                                      "this binding was never certified; \
-                                       there is nothing to retract");
-
-                            if user_supplied_userids {
-                                return Err(anyhow::anyhow!(
-                                    "You never certified {} for {}, \
-                                     there is nothing to retract.",
-                                    Safe(userid), cert.fingerprint()));
-                            } else {
-                                return Ok(vec![ Packet::from(userid.clone()) ]);
-                            }
+                            self.output(
+                                self.params(),
+                                Output::CertificationSkipped(
+                                    output::CertificationSkipped {
+                                        cert: cert.clone(),
+                                        userid: userid.clone(),
+                                        reason: error::CertificationSkippedReason::NothingToRetract(
+                                            error::NothingToRetract {
+                                                fingerprint: cert.fingerprint(),
+                                                userid: userid.clone(),
+                                            }),
+                                    }))?;
+                            return Ok(vec![ Packet::from(userid.clone()) ]);
                         }
                     } else {
-                        if let RevocationStatus::Revoked(_)
+                        if let RevocationStatus::Revoked(revs)
                             = ua.revocation_status(sequoia.policy(), sequoia.time())
                         {
-                            // It's revoked.
-                            if user_supplied_userids {
-                                // It was explicitly mentioned.  Return an
-                                // error.
-                                return Err(anyhow::anyhow!(
-                                    "Can't certify {} for {}, it's revoked",
-                                    Safe(userid), cert.fingerprint()));
-                            } else {
-                                // We're just considering valid, self-signed
-                                // user IDs.  Silently, skip it.
-                                return Ok(vec![]);
-                            }
+                            self.output(
+                                self.params(),
+                                Output::CertificationFailed(
+                                    output::CertificationFailed {
+                                        cert: cert.clone(),
+                                        userid: userid.clone(),
+                                        error: Error::CertificationError(
+                                            error::Revoked {
+                                                fingerprint: cert.fingerprint(),
+                                                userid: userid.clone(),
+                                                revocation: revs[0],
+                                            })
+                                    }))?;
                         }
                     }
                 } else if retract {
-                    emit_cert_userid(unless_quiet, cert, userid)?;
-                    wwriteln!(stream = unless_quiet, initial_indent = "   - ",
-                              "this binding was never certified; \
-                               there is nothing to retract");
-
-                    if user_supplied_userids {
-                        return Err(anyhow::anyhow!(
-                            "You never certified {} for {}, \
-                             there is nothing to retract.",
-                            Safe(userid), cert.fingerprint()));
-                    } else {
-                        // The user passed --all.  Don't error out if some
-                        // user IDs were not linked.  Instead, return a
-                        // signature packet to indicate that we processed
-                        // something; just don't return a signature.
-                        return Ok(vec![ Packet::from(userid.clone()) ]);
-                    }
+                    // Retracting an unknown user ID.
+                    self.output(
+                        self.params(),
+                        Output::CertificationSkipped(
+                            output::CertificationSkipped {
+                                cert: cert.clone(),
+                                userid: userid.clone(),
+                                reason: error::CertificationSkippedReason::NothingToRetract(
+                                    error::NothingToRetract {
+                                        fingerprint: cert.fingerprint(),
+                                        userid: userid.clone(),
+                                    }),
+                            }))?;
+                    return Ok(vec![ Packet::from(userid.clone()) ]);
                 }
 
                 if let Some(active_certification) = active_certification {
                     let active_certification_ct
                         = active_certification.signature_creation_time()
                         .expect("valid signature");
-
-                    let retracted = matches!(active_certification.trust_signature(),
-                                             Some((_depth, 0)));
-                    if retracted {
-                        emit_cert_userid(unless_quiet, cert, userid)?;
-                        wwriteln!(stream = unless_quiet, initial_indent = "   - ",
-                                  "a prior certification was retracted at {}",
-                                  active_certification_ct.convert());
-                    } else {
-                        emit_cert_userid(unless_quiet, cert, userid)?;
-                        wwriteln!(stream = unless_quiet, initial_indent = "   - ",
-                                  "was previously certified at {}",
-                                  active_certification_ct.convert());
-                    }
 
                     let diff = CertificationDiff::for_builder(
                         &active_certification,
@@ -1286,19 +1515,6 @@ The certifier is the same as the certificate to certify."));
             .flatten()
             .collect::<Vec<Packet>>();
 
-        if certifications.is_empty() {
-            if retract {
-                return Err(anyhow::anyhow!(
-                    "Can't retract links for {}.  There is nothing to retract.",
-                    cert.fingerprint()));
-            } else {
-                return Err(anyhow::anyhow!(
-                    "Can't certify {}.  The certificate has no self-signed \
-                     user IDs and you didn't specify any user IDs to certify.",
-                    cert.fingerprint()));
-            }
-        }
-
         if certifications.iter().all(|p| matches!(p, Packet::UserID(_))) {
             // There are no signatures to insert.  We're done.
             return Ok(());
@@ -1308,23 +1524,6 @@ The certifier is the same as the certificate to certify."));
 
         if let Some((path, mut output)) = output {
             cert.serialize(&mut output)?;
-
-            if exportable {
-                if let Some(path) = path {
-                    sequoia.hint(format_args!(
-                        "Updated certificate written to {}.  \
-                         To make the update effective, it has to be published \
-                         so that others can find it, for example using:",
-                        path.display()))
-                        .sq().arg("network").arg("keyserver").arg("publish")
-                        .arg_value("--cert-file", path.display())
-                        .done();
-                } else {
-                    sequoia.hint(format_args!(
-                        "To make the update effective, it has to be published \
-                         so that others can find it."));
-                }
-            }
         } else {
             // Import it.
             let cert_store = sequoia.cert_store_or_else()?;
@@ -1333,14 +1532,6 @@ The certifier is the same as the certificate to certify."));
             if let Err(err) = cert_store.update(Arc::new(cert.into())) {
                 weprintln!("Error importing updated cert: {}", err);
                 return Err(err);
-            } else if exportable {
-                sequoia.hint(format_args!(
-                    "Imported updated cert into the cert store.  \
-                     To make the update effective, it has to be published \
-                     so that others can find it, for example using:"))
-                    .sq().arg("network").arg("keyserver").arg("publish")
-                    .arg_value("--cert", fipr)
-                    .done();
             }
         }
 
