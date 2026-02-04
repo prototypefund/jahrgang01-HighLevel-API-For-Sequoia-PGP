@@ -185,27 +185,15 @@ pub fn dispatch(sq: Sq, c: download::Command)
     let signature_url = c.detached;
     let signatures = c.signatures;
 
-    // We cannot use partition(), as it requires CertDesignator to implement
-    // `std::marker::Copy`.
-    let (signer_designators, self_auth_designators): (Vec<CertDesignator>, Vec<CertDesignator>) = {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-
-        for signer in &c.signers.designators {
-            match signer {
-                CertDesignator::Cert(_) => right.push(signer.clone()),
-                _ => left.push(signer.clone()),
-            }
-        }
-        (left, right)
-    };
+    let (self_auth_designators, signer_designators, _with_passwords) =
+        c.signers.partition(|signer| {
+            matches!(signer, CertDesignator::Cert(_))
+        });
 
     let signers =
-        sq.resolve_certs_or_fail(&signer_designators.into(), TrustThreshold::Full)?;
+        sq.resolve_certs_or_fail(&signer_designators, TrustThreshold::Full)?;
     let self_auth_signers =
-        sq.resolve_certs_or_fail(&self_auth_designators.into(), TrustThreshold::YOLO)?;
-    let mut all_signers = signers.clone();
-    all_signers.extend_from_slice(&self_auth_signers.clone()[..]);
+        sq.resolve_certs_or_fail(&self_auth_designators, TrustThreshold::YOLO)?;
 
     let output = c.output;
 
@@ -345,11 +333,13 @@ pub fn dispatch(sq: Sq, c: download::Command)
             let progress_bar_ = progress_bar.downgrade();
             let sq_ = &sq;
             let signers_ = &signers;
+            let self_auth_signers_ = &self_auth_signers;
             scope.spawn(move || {
                 let result = (|| {
                     let progress_bar = progress_bar_;
                     let sq = sq_;
                     let signers = signers_;
+                    let self_auth_signers = self_auth_signers_;
 
                     let mut sig_file = if let Ok(sig_file)
                         = request_rx.blocking_recv()
@@ -428,7 +418,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
 
                                     // Check self authenticated certificates
                                     // first.
-                                    for self_auth_signer in &self_auth_signers {
+                                    for self_auth_signer in self_auth_signers {
                                         if cert.key_handle().aliases(&self_auth_signer.key_handle()) {
                                             authenticated = true;
                                             return;
@@ -634,6 +624,10 @@ pub fn dispatch(sq: Sq, c: download::Command)
     verifier.detached_args(None, data_file.path());
 
     verifier.signatures(signatures);
+
+    let mut self_auth_signers = self_auth_signers;
+    let mut all_signers = signers;
+    all_signers.extend_from_slice(&mut self_auth_signers);
     if ! all_signers.is_empty() {
         verifier.designated_signers(all_signers);
     }
