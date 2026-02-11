@@ -347,7 +347,25 @@ fn inspect_cert(
     )?;
     writeln!(output)?;
 
-    for skb in cert.keys().subkeys() {
+    // Sort the subkeys by their key flags. 
+    let mut subkeys = cert.keys()
+        .subkeys()
+        .collect::<Vec<_>>();
+    subkeys.sort_by(|a, b| {
+            let va_result = a.with_policy(sq.policy(), sq.time());
+            let vb_result = b.with_policy(sq.policy(), sq.time());
+
+            match (va_result, vb_result) {
+                (Ok(va), Ok(vb)) => va.key_flags().cmp(&vb.key_flags()),
+                // Sort invalid keys to the end.
+                (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+                // No key flags available at all.
+                (Err(_), Err(_)) => std::cmp::Ordering::Less,
+            }
+        });
+
+    for skb in subkeys {
         writeln!(output, "{:>WIDTH$}: {}", "Subkey", skb.key().fingerprint())?;
         inspect_revocation(output, skb.revocation_status(sq.policy(), sq.time()))?;
         match skb.binding_signature(sq.policy(), sq.time()) {
