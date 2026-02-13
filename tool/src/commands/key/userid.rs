@@ -19,6 +19,7 @@ use openpgp::Packet;
 use openpgp::Result;
 
 use sequoia::cert_store;
+use sequoia::types::TrustAmount;
 use cert_store::StoreUpdate;
 
 use sequoia::types::TrustThreshold;
@@ -26,7 +27,9 @@ use sequoia::types::TrustThreshold;
 use crate::Sq;
 use crate::cli::key::userid::RevokeCommand;
 use crate::cli::types::userid_designator::ResolvedUserID;
+use crate::cli::types::Expiration;
 use crate::cli;
+use crate::common::password;
 use crate::common::RevocationOutput;
 use crate::common::get_secret_signer;
 use crate::common::ui;
@@ -258,7 +261,8 @@ fn userid_add(
     let mut add: Vec<Packet> = vec![];
 
     // Make new User IDs and binding signatures
-    for uid in command.userid {
+    for uid in &command.userid {
+        let uid = uid.clone();
         let uid: UserID = uid.into();
         add.push(uid.clone().into());
 
@@ -268,6 +272,31 @@ fn userid_add(
         let binding = uid.bind(&mut signer, &cert, sb.clone())?;
         add.push(binding.into());
     }
+
+    // Mark the new user IDs as authenticated.
+    let trust_root = sq.local_trust_root()?;
+    let trust_root = trust_root.to_cert()?;
+    let prompt = password::Prompt::new(&sq, true);
+    sequoia::pki::certify::certify(
+        &mut std::io::stderr(),
+        &sq.sequoia,
+        false, // Recreate.
+        &trust_root,
+        &cert,
+        &command.userid.into_iter().map(Into::into)
+            .collect::<Vec<_>>(),
+        true, // User-supplied user IDs.
+        &[(TrustAmount::Full, Expiration::Never)],
+        // No trusted introducer.
+        0, // Trust depth.
+        &[][..], // Domain.
+        &[][..], // Regex.
+        true, // Local.
+        false, // Non-revocable.
+        &[][..], // Notations.
+        None, // Output.
+        prompt,
+    )?;
 
     // Merge the new User IDs into cert.
     let cert = cert.insert_packets(add)?.0;
