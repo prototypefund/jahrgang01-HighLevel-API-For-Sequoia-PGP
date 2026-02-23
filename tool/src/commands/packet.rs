@@ -1,5 +1,4 @@
 use std::{
-    fs::File,
     io::{self, Write},
 };
 
@@ -28,6 +27,7 @@ use openpgp::serialize::stream::Message;
 use sequoia::packet::dump;
 use sequoia::types::Convert;
 use sequoia::types::TrustThreshold;
+use sequoia::types::PartFileWriter;
 
 use crate::Sq;
 use crate::Result;
@@ -193,7 +193,7 @@ pub fn split(sq: Sq, c: SplitCommand) -> Result<()>
                     filename.push(
                         pp.packet.tag().to_string().replace(" ", "-"));
 
-                    let sink = File::create(filename)
+                    let sink = PartFileWriter::create_with_restricted_permissions(filename, true)
                         .context("Failed to create output file")?;
                     Box::new(sink)
                 }

@@ -1,6 +1,5 @@
 use std::{
     collections::btree_map::{BTreeMap, Entry},
-    fs::File,
     io,
     path::PathBuf,
 };
@@ -34,6 +33,7 @@ use openpgp::{
     parse::Parse,
     serialize::Serialize,
 };
+use sequoia::types::PartFileWriter;
 
 use crate::{
     Sq,
@@ -291,16 +291,16 @@ fn split(input: &mut (dyn io::Read + Sync + Send), prefix: &str, binary: bool)
             .and_then(to_filename_fragment)
         {
             let filename_email = format!("{}-{}", filename, f);
-            if let Ok(s) = File::create(filename_email) {
+            if let Ok(s) = PartFileWriter::create_with_restricted_permissions(filename_email, true) {
                 s
             } else {
                 // Degrade gracefully in case our sanitization
                 // produced an invalid filename on this system.
-                File::create(&filename)
+                PartFileWriter::create_with_restricted_permissions(&filename, true)
                     .context(format!("Writing cert to {:?} failed", filename))?
             }
         } else {
-            File::create(&filename)
+            PartFileWriter::create_with_restricted_permissions(&filename, true)
                 .context(format!("Writing cert to {:?} failed", filename))?
         };
 
