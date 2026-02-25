@@ -29,6 +29,8 @@ use cert_store::StoreUpdate;
 
 use sequoia::types::TrustThreshold;
 
+use sequoia::config::Verbosity;
+
 use crate::{
     Sq,
     cli::cert::lint::Command,
@@ -192,11 +194,39 @@ fn update_subkey_binding<P>(sq: &Sq,
     Ok(sig)
 }
 
-pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
+#[derive(Default)]
+struct LintStats{
+    // The number of valid and invalid certificates (according to
+    // SP+SHA-1).
+    certs_valid: usize,
+    certs_invalid: usize,
+
     // Number of certs that have issues.
-    let mut certs_with_issues = 0;
+    certs_with_issues: usize,
+
+    // Certificates that are revoked.
+    certs_revoked: usize,
+    certs_with_inadequota_revocations: usize,
+    certs_expired: usize,
+
+    // Certificates that are valid and have a valid User ID.
+    certs_sp_sha1_userids: usize,
+    certs_with_a_sha1_protected_userid: usize,
+    certs_with_only_sha1_protected_userids: usize,
+
+    // Subkeys.
+    certs_with_subkeys: usize,
+    certs_with_a_sha1_protected_binding_sig: usize,
+    certs_with_signing_subkeys: usize,
+    certs_with_sha1_protected_backsig: usize,
+
     // Whether we were unable to fix at least one issue.
-    let mut unfixed_issue = 0;
+    unfixed_issue: usize,
+}
+
+
+pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
+    let mut stats: LintStats =  LintStats::default();
 
     let at = sq.policy().time().unwrap_or_else(|| SystemTime::now());
 
@@ -210,27 +240,6 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
     let mut sp_sha1 = StandardPolicy::at(at);
     sp_sha1.accept_hash(HashAlgorithm::SHA1);
     let sp_sha1 = &sp_sha1;
-
-    // The number of valid and invalid certificates (according to
-    // SP+SHA-1).
-    let mut certs_valid = 0;
-    let mut certs_invalid = 0;
-
-    // Certificates that are revoked.
-    let mut certs_revoked = 0;
-    let mut certs_with_inadequota_revocations = 0;
-    let mut certs_expired = 0;
-
-    // Certificates that are valid and have a valid User ID.
-    let mut certs_sp_sha1_userids = 0;
-    let mut certs_with_a_sha1_protected_userid = 0;
-    let mut certs_with_only_sha1_protected_userids = 0;
-
-    // Subkeys.
-    let mut certs_with_subkeys = 0;
-    let mut certs_with_a_sha1_protected_binding_sig = 0;
-    let mut certs_with_signing_subkeys = 0;
-    let mut certs_with_sha1_protected_backsig = 0;
 
     let reference_time = sq.time();
 
@@ -281,7 +290,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                     #[allow(unused_assignments)]
                     {
                         if ! found_issue {
-                            certs_with_issues += 1;
+                            stats.certs_with_issues += 1;
                             found_issue = true;
                         }
                         if ! sq.quiet() {
@@ -320,13 +329,13 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                 diag!("Certificate {} is not valid under \
                        the standard policy + SHA-1: {}",
                       cert.keyid().to_hex(), err);
-                certs_invalid += 1;
-                unfixed_issue += 1;
+                stats.certs_invalid += 1;
+                stats.unfixed_issue += 1;
                 continue;
             }
             let sp_sha1_vc = sp_sha1_vc.unwrap();
 
-            certs_valid += 1;
+            stats.certs_valid += 1;
 
             // Check if the certificate is revoked.
             //
@@ -356,7 +365,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
             if let RevocationStatus::Revoked(mut revs)
                 = sp_sha1_vc.revocation_status()
             {
-                certs_revoked += 1;
+                stats.certs_revoked += 1;
 
                 if sp_vc.is_err() {
                     // Cases #1 and #2.  Nothing to do.
@@ -402,7 +411,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                     if rev.hash_algo() == HashAlgorithm::SHA1 {
                         if ! inadequate_revocation {
                             inadequate_revocation = true;
-                            certs_with_inadequota_revocations += 1;
+                            stats.certs_with_inadequota_revocations += 1;
                         }
 
                         diag!("Certificate {}: Revocation certificate \
@@ -418,7 +427,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                                     updates.push(sig);
                                 }
                                 Err(err) => {
-                                    unfixed_issue += 1;
+                                    stats.unfixed_issue += 1;
                                     weprintln!("Certificate {}: \
                                                 Failed to update \
                                                 revocation certificate \
@@ -449,14 +458,14 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                     // It only uses SHA1, and under SP+SHA1,
                     // it is expired.  Invalid or expired, we
                     // don't need to fix it.
-                    certs_expired += 1;
+                    stats.certs_expired += 1;
                     next_cert!();
                 }
                 (Err(_), Ok(Err(_))) => {
                     // SP+SHA1: Not alive, SP: Not alive.
                     //
                     // However you look at it, it's expired.
-                    certs_expired += 1;
+                    stats.certs_expired += 1;
                     next_cert!();
                 }
                 (Err(_), Ok(Ok(_))) => {
@@ -519,7 +528,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
             for ua in sp_sha1_vc.userids().filter(not_revoked) {
                 if ! a_userid {
                     a_userid = true;
-                    certs_sp_sha1_userids += 1;
+                    stats.certs_sp_sha1_userids += 1;
                 }
 
                 let sig = ua.binding_signature();
@@ -531,7 +540,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
 
                     if !sha1_protected_userid {
                         sha1_protected_userid = true;
-                        certs_with_a_sha1_protected_userid += 1;
+                        stats.certs_with_a_sha1_protected_userid += 1;
                     }
                     if args.fix {
                         match update_user_id_binding(
@@ -541,7 +550,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                                 updates.push(sig);
                             }
                             Err(err) => {
-                                unfixed_issue += 1;
+                                stats.unfixed_issue += 1;
                                 weprintln!("Certificate {}: User ID {}: \
                                             Failed to update \
                                             binding signature: {}",
@@ -559,7 +568,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
             }
 
             if sha1_protected_userid && ! not_sha1_protected_userid {
-                certs_with_only_sha1_protected_userids += 1;
+                stats.certs_with_only_sha1_protected_userids += 1;
             }
 
             let sha1_subkeys: Vec<_> = sp_sha1_vc
@@ -567,7 +576,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                 .revoked(false).alive()
                 .collect();
             if sha1_subkeys.len() > 0 {
-                certs_with_subkeys += 1;
+                stats.certs_with_subkeys += 1;
 
                 // Does this certificate have any subkeys whose
                 // binding signatures use SHA-1?
@@ -583,7 +592,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                               ka.key().keyid().to_hex());
                         if ! uses_sha1_protected_binding_sig {
                             uses_sha1_protected_binding_sig = true;
-                            certs_with_a_sha1_protected_binding_sig += 1;
+                            stats.certs_with_a_sha1_protected_binding_sig += 1;
                         }
                         if args.fix {
                             match update_subkey_binding(
@@ -591,7 +600,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                             {
                                 Ok(sig) => updates.push(sig),
                                 Err(err) => {
-                                    unfixed_issue += 1;
+                                    stats.unfixed_issue += 1;
                                     weprintln!("Certificate {}, key {}: \
                                                 Failed to update \
                                                 binding signature: {}",
@@ -618,7 +627,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
 
                     if ! uses_certs_with_signing_subkeys {
                         uses_certs_with_signing_subkeys = true;
-                        certs_with_signing_subkeys += 1;
+                        stats.certs_with_signing_subkeys += 1;
                     }
 
                     // Get the cryptographically valid backsigs.
@@ -671,7 +680,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                               sig.hash_algo());
                         if ! uses_sha1_protected_backsig {
                             uses_sha1_protected_backsig = true;
-                            certs_with_sha1_protected_backsig += 1;
+                            stats.certs_with_sha1_protected_backsig += 1;
                         }
                         if args.fix {
                             match update_subkey_binding(
@@ -679,7 +688,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                             {
                                 Ok(sig) => updates.push(sig),
                                 Err(err) => {
-                                    unfixed_issue += 1;
+                                    stats.unfixed_issue += 1;
                                     weprintln!("Certificate {}, key: {}: \
                                                 Failed to update \
                                                 binding signature: {}",
@@ -700,7 +709,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
                               sig.digest_prefix()[1],
                               ka.key().keyid().to_hex(),
                               err);
-                        unfixed_issue += 1;
+                        stats.unfixed_issue += 1;
                     }
                 }
             }
@@ -721,6 +730,16 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
         out.finalize()?;
     }
 
+    if ! sq.quiet() {
+        print_lint_stats(stats, sq.config().verbosity(), args.fix)?;
+    }
+
+    Ok(())
+}
+
+fn print_lint_stats(stats: LintStats, verbosity: Verbosity, fix: bool)
+    -> Result<()>
+{
     let pl = |n, singular, plural| { if n == 1 { singular } else { plural } };
     macro_rules! err {
         ($n:expr, $($arg:tt)*) => {{
@@ -749,111 +768,109 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
         }};
     }
 
-    if ! sq.quiet() {
-        weprintln!("Examined {} {}.",
-                   certs_valid + certs_invalid,
-                   pl(certs_valid + certs_invalid,
-                      "certificate", "certificates"));
+    weprintln!("Examined {} {}.",
+        stats.certs_valid + stats.certs_invalid,
+        pl(stats.certs_valid + stats.certs_invalid,
+            "certificate", "certificates"));
 
-        err!(certs_invalid,
-             "  {} {} invalid and {} not linted.",
-             certs_invalid,
-             pl(certs_invalid, "certificate is", "certificates are"),
-             pl(certs_invalid, "was", "were"));
-        if certs_valid > 0 {
-            weprintln!("  {} {} linted.",
-                       certs_valid,
-                       pl(certs_valid,
-                          "certificate was", "certificates were"));
-            err!(certs_with_issues,
-                 "  {} of the {} certificates ({}%) \
-                  {} at least one issue.",
-                 certs_with_issues,
-                 certs_valid + certs_invalid,
-                 certs_with_issues * 100 / (certs_valid + certs_invalid),
-                 pl(certs_with_issues, "has", "have"));
+    err!(stats.certs_invalid,
+        "  {} {} invalid and {} not linted.",
+        stats.certs_invalid,
+        pl(stats.certs_invalid, "certificate is", "certificates are"),
+        pl(stats.certs_invalid, "was", "were"));
+    if stats.certs_valid > 0 {
+        weprintln!("  {} {} linted.",
+            stats.certs_valid,
+            pl(stats.certs_valid,
+                "certificate was", "certificates were"));
+        err!(stats.certs_with_issues,
+            "  {} of the {} certificates ({}%) \
+            {} at least one issue.",
+            stats.certs_with_issues,
+            stats.certs_valid + stats.certs_invalid,
+            stats.certs_with_issues * 100 / (stats.certs_valid + stats.certs_invalid),
+            pl(stats.certs_with_issues, "has", "have"));
 
-            weprintln!("{} of the linted certificates {} revoked.",
-                       certs_revoked,
-                       pl(certs_revoked, "was", "were"));
-            if sq.verbose() || certs_revoked > 0 {
-                err!(certs_with_inadequota_revocations,
-                    "  {} of the {} certificates has revocation certificates \
-                    that are weaker than the certificate and should be \
-                    recreated.",
-                    certs_with_inadequota_revocations,
-                    certs_revoked);
-            }
+        weprintln!("{} of the linted certificates {} revoked.",
+            stats.certs_revoked,
+            pl(stats.certs_revoked, "was", "were"));
+        if verbosity.verbose() || stats.certs_revoked > 0 {
+            err!(stats.certs_with_inadequota_revocations,
+                "  {} of the {} certificates has revocation certificates \
+                that are weaker than the certificate and should be \
+                recreated.",
+                stats.certs_with_inadequota_revocations,
+                stats.certs_revoked);
+        }
 
-            weprintln!("{} of the linted certificates {} expired.",
-                       certs_expired,
-                       pl(certs_expired, "was", "were"));
+        weprintln!("{} of the linted certificates {} expired.",
+            stats.certs_expired,
+            pl(stats.certs_expired, "was", "were"));
 
-            weprintln!("{} of the non-revoked linted {} at least one non-revoked User ID.",
-                       certs_sp_sha1_userids,
-                       pl(certs_sp_sha1_userids,
-                          "certificate has", "certificates have"));
-            if sq.verbose() || certs_sp_sha1_userids > 0 {
-                err!(certs_with_a_sha1_protected_userid,
-                    "  {} {} at least one User ID protected by SHA-1.",
-                    certs_with_a_sha1_protected_userid,
-                    pl(certs_with_a_sha1_protected_userid, "has", "have"));
-                err!(certs_with_only_sha1_protected_userids,
-                    "  {} {} all User IDs protected by SHA-1.",
-                    certs_with_only_sha1_protected_userids,
-                    pl(certs_with_only_sha1_protected_userids,
-                        "has", "have"));
-            }
+        weprintln!("{} of the non-revoked linted {} at least one non-revoked User ID.",
+            stats.certs_sp_sha1_userids,
+            pl(stats.certs_sp_sha1_userids,
+                "certificate has", "certificates have"));
+        if verbosity.verbose() || stats.certs_sp_sha1_userids > 0 {
+            err!(stats.certs_with_a_sha1_protected_userid,
+                "  {} {} at least one User ID protected by SHA-1.",
+                stats.certs_with_a_sha1_protected_userid,
+                pl(stats.certs_with_a_sha1_protected_userid, "has", "have"));
+            err!(stats.certs_with_only_sha1_protected_userids,
+                "  {} {} all User IDs protected by SHA-1.",
+                stats.certs_with_only_sha1_protected_userids,
+                pl(stats.certs_with_only_sha1_protected_userids,
+                    "has", "have"));
+        }
 
-            weprintln!("{} of the non-revoked linted certificates {} at least one \
-                        non-revoked, live subkey:",
-                       certs_with_subkeys,
-                       pl(certs_with_subkeys,
-                          "has", "have"));
-            if sq.verbose() || certs_with_subkeys > 0 {
-                err!(certs_with_a_sha1_protected_binding_sig,
-                    "  {} {} at least one non-revoked, live subkey with \
-                    a binding signature that uses SHA-1.",
-                    certs_with_a_sha1_protected_binding_sig,
-                    pl(certs_with_a_sha1_protected_binding_sig,
-                        "has", "have"));
-            }
+        weprintln!("{} of the non-revoked linted certificates {} at least one \
+            non-revoked, live subkey:",
+            stats.certs_with_subkeys,
+            pl(stats.certs_with_subkeys,
+                "has", "have"));
+        if verbosity.verbose() || stats.certs_with_subkeys > 0 {
+            err!(stats.certs_with_a_sha1_protected_binding_sig,
+                "  {} {} at least one non-revoked, live subkey with \
+                a binding signature that uses SHA-1.",
+                stats.certs_with_a_sha1_protected_binding_sig,
+                pl(stats.certs_with_a_sha1_protected_binding_sig,
+                    "has", "have"));
+        }
 
-            weprintln!("{} of the non-revoked linted certificates {} at least one non-revoked, live, \
-                        signing-capable subkey.",
-                       certs_with_signing_subkeys,
-                       pl(certs_with_signing_subkeys,
-                          "has", "have"));
-            if sq.verbose() || certs_with_signing_subkeys > 0 {
-                err!(certs_with_sha1_protected_backsig,
-                    "  {} {} at least one non-revoked, live, signing-capable subkey \
-                    with a strong binding signature, but a backsig \
-                    that uses SHA-1.",
-                    certs_with_sha1_protected_backsig,
-                    pl(certs_with_sha1_protected_backsig,
-                        "certificate has", "certificates have"));
-            }
+        weprintln!("{} of the non-revoked linted certificates {} at least one non-revoked, live, \
+            signing-capable subkey.",
+            stats.certs_with_signing_subkeys,
+            pl(stats.certs_with_signing_subkeys,
+                "has", "have"));
+        if verbosity.verbose() || stats.certs_with_signing_subkeys > 0 {
+            err!(stats.certs_with_sha1_protected_backsig,
+                "  {} {} at least one non-revoked, live, signing-capable subkey \
+                with a strong binding signature, but a backsig \
+                that uses SHA-1.",
+                stats.certs_with_sha1_protected_backsig,
+                pl(stats.certs_with_sha1_protected_backsig,
+                    "certificate has", "certificates have"));
         }
     }
 
-    if args.fix {
-        if unfixed_issue > 0 {
-            if ! sq.quiet() {
-                err!(unfixed_issue,
-                     "Failed to fix {} {}.",
-                     unfixed_issue,
-                     pl(unfixed_issue, "issue", "issues"));
+    if fix {
+        if stats.unfixed_issue > 0 {
+            if ! verbosity.quiet() {
+                err!(stats.unfixed_issue,
+                    "Failed to fix {} {}.",
+                    stats.unfixed_issue,
+                    pl(stats.unfixed_issue, "issue", "issues"));
             }
             return Err(anyhow::anyhow!(
                 "Failed to fix {} {}",
-                unfixed_issue,
-                pl(unfixed_issue, "issue", "issues")));
+                stats.unfixed_issue,
+                pl(stats.unfixed_issue, "issue", "issues")));
         }
-    } else if certs_with_issues > 0 {
+    } else if stats.certs_with_issues > 0 {
         return Err(anyhow::anyhow!("{} {} have at least one issue",
-                                   certs_with_issues,
-                                   pl(certs_with_issues,
-                                      "certificate", "certificates")));
+            stats.certs_with_issues,
+            pl(stats.certs_with_issues,
+                "certificate", "certificates")));
     }
 
     Ok(())
