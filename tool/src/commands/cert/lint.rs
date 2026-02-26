@@ -224,6 +224,11 @@ struct LintStats{
     unfixed_issue: usize,
 }
 
+struct LintResult {
+    issues: Vec<String>,
+    updates: Vec<Signature>,
+}
+
 fn lint_cert(
     cert: &Cert, // The certificate to be linted.
     sp: &StandardPolicy,
@@ -233,24 +238,23 @@ fn lint_cert(
     verbosity: &Verbosity,
     fix: bool,
     sq: &Sq)
-    -> (usize, Vec<Signature>)
+    -> LintResult
 {
-    let mut found_issues: usize = 0;
+    let mut result = LintResult {
+        issues: Vec::new(),
+        updates: Vec::new(),
+    };
+
     macro_rules! diag {
         ($($arg:tt)*) => {{
             {
-                if found_issues == 0 {
-                    stats.certs_with_issues += 1;
-                }
-                found_issues += 1;
                 if ! verbosity.quiet() {
                     weprintln!($($arg)*);
                 }
+                result.issues.push(format!($($arg)*));
             }
         }};
     }
-
-    let mut updates: Vec<Signature> = Vec::new();
 
     let sp_vc = cert.with_policy(sp, reference_time);
 
@@ -261,7 +265,7 @@ fn lint_cert(
               cert.keyid().to_hex(), err);
         stats.certs_invalid += 1;
         stats.unfixed_issue += 1;
-        return (found_issues, updates);
+        return result;
     }
     let sp_sha1_vc = sp_sha1_vc.unwrap();
 
@@ -299,7 +303,7 @@ fn lint_cert(
 
         if sp_vc.is_err() {
             // Cases #1 and #2.  Nothing to do.
-           return (found_issues, updates);
+           return result;
         }
 
         // Dedup based on creation time and the reason
@@ -353,7 +357,7 @@ fn lint_cert(
                     match update_cert_revocation(&sq, &cert, rev, &reference_time)
                     {
                         Ok(sig) => {
-                            updates.push(sig);
+                            result.updates.push(sig);
                         }
                         Err(err) => {
                             stats.unfixed_issue += 1;
@@ -372,7 +376,7 @@ fn lint_cert(
 
             continue;
         }
-        return (found_issues, updates);
+        return result;
     }
 
 
@@ -387,14 +391,14 @@ fn lint_cert(
             // it is expired.  Invalid or expired, we
             // don't need to fix it.
             stats.certs_expired += 1;
-            return (found_issues, updates);
+            return result;
         }
         (Err(_), Ok(Err(_))) => {
             // SP+SHA1: Not alive, SP: Not alive.
             //
             // However you look at it, it's expired.
             stats.certs_expired += 1;
-            return (found_issues, updates);
+            return result;
         }
         (Err(_), Ok(Ok(_))) => {
             // SP+SHA1: Not alive, SP: Alive
@@ -475,7 +479,7 @@ fn lint_cert(
                     &sq, &ua, &reference_time)
                 {
                     Ok(sig) => {
-                        updates.push(sig);
+                        result.updates.push(sig);
                     }
                     Err(err) => {
                         stats.unfixed_issue += 1;
@@ -526,7 +530,7 @@ fn lint_cert(
                     match update_subkey_binding(
                         &sq, &ka, &reference_time)
                     {
-                        Ok(sig) => updates.push(sig),
+                        Ok(sig) => result.updates.push(sig),
                         Err(err) => {
                             stats.unfixed_issue += 1;
                             weprintln!("Certificate {}, key {}: \
@@ -614,7 +618,7 @@ fn lint_cert(
                     match update_subkey_binding(
                         &sq, &ka, &reference_time)
                     {
-                        Ok(sig) => updates.push(sig),
+                        Ok(sig) => result.updates.push(sig),
                         Err(err) => {
                             stats.unfixed_issue += 1;
                             weprintln!("Certificate {}, key: {}: \
@@ -642,7 +646,7 @@ fn lint_cert(
         }
     }
 
-    if found_issues > 0 {
+    if result.issues.len() > 0 {
         if let Err(err) = sp_vc {
             diag!("Certificate {} is not valid under \
                    the standard policy: {}",
@@ -650,7 +654,7 @@ fn lint_cert(
         }
     }
 
-    (found_issues, updates)
+    result
 }
 
 pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
@@ -708,11 +712,13 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
     let verbosity = sq.config().verbosity();
 
     for cert in certs {
-        let (_found_issues, updates)
-            = lint_cert(&cert, sp, sp_sha1,reference_time, &mut stats,
-                        &verbosity, args.fix, &sq);
-        if updates.len() > 0 {
-            let cert = cert.insert_packets(updates)?.0;
+        let result = lint_cert(&cert, sp, sp_sha1,reference_time, &mut stats,
+                               &verbosity, args.fix, &sq);
+        if result.issues.len() > 0 {
+            stats.certs_with_issues += 1;
+        }
+        if result.updates.len() > 0 {
+            let cert = cert.insert_packets(result.updates)?.0;
             if let Some(mut out) = out.as_mut() {
                 cert.as_tsk().serialize(&mut out)?;
             } else {
