@@ -235,7 +235,6 @@ fn lint_cert(
     sp_sha1: &StandardPolicy,
     reference_time: SystemTime,
     stats: &mut LintStats,
-    verbosity: &Verbosity,
     fix: bool,
     sq: &Sq)
     -> LintResult
@@ -246,14 +245,7 @@ fn lint_cert(
     };
 
     macro_rules! diag {
-        ($($arg:tt)*) => {{
-            {
-                if ! verbosity.quiet() {
-                    weprintln!($($arg)*);
-                }
-                result.issues.push(format!($($arg)*));
-            }
-        }};
+        ($($arg:tt)*) => (result.issues.push(format!($($arg)*)));
     }
 
     let sp_vc = cert.with_policy(sp, reference_time);
@@ -713,9 +705,15 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
 
     for cert in certs {
         let result = lint_cert(&cert, sp, sp_sha1,reference_time, &mut stats,
-                               &verbosity, args.fix, &sq);
+                               args.fix, &sq);
         if result.issues.len() > 0 {
             stats.certs_with_issues += 1;
+        }
+
+        if ! verbosity.quiet() {
+            for issue in &result.issues {
+                weprintln!("{}", issue);
+            }
         }
         if result.updates.len() > 0 {
             let cert = cert.insert_packets(result.updates)?.0;
