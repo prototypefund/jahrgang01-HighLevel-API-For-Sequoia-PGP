@@ -1,3 +1,7 @@
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+
 use chrono::DateTime;
 use chrono::Utc;
 
@@ -215,10 +219,30 @@ pub fn generate(
         if let Some(home) = sq.sequoia.home() {
             let dir = home.data_dir(sequoia::directories::Component::Other(
                 "revocation-certificates".into()));
-            std::fs::create_dir_all(&dir)
+
+            #[cfg(unix)]
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
                 .with_context(|| {
                     format!("While creating {}", dir.display())
                 })?;
+
+            // dont' try to set permissions if not(unix)
+            #[cfg(not(unix))]
+            DirBuilder::new()
+                .recursive(true)
+                .create(&dir)
+                .with_context(|| {
+                    format!("While creating {}", dir.display())
+                })?;
+
+            // on unix stubbornly set permissions of the
+            // revocation directory to 0o700, this fixes already existing
+            // directories too.
+            #[cfg(unix)]
+            std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
 
             (cert, rev) = gen()?;
             FileOrStdout::new(
@@ -254,6 +278,12 @@ pub fn generate(
         Packet::from(cert.primary_key().key().clone()).serialize(&mut w)?;
         Packet::Signature(rev).serialize(&mut w)?;
         w.finalize()?;
+        // on unix set permissions of the revocation file to 0o600
+        #[cfg(unix)]
+        if let Some(path) = rev_path.path() {
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        }
+
     }
 
     // write out key
