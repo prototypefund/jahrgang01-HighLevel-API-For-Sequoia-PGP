@@ -538,9 +538,8 @@ pub fn dispatch(sq: Sq, c: download::Command)
                                     "Verify that one of the certificates is \
                                      authentic, and then link it:"))
                                 .sq().arg("pki").arg("link").arg("add")
-                                    .arg_value_hidden("--cert",
-                                                      issuer,
-                                                      "FINGERPRINT")
+                                    .arg_value("--cert", issuer)
+                                    .arg("--all")
                                     .done();
                             }
                         }
