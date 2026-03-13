@@ -233,7 +233,7 @@ fn lint_cert(
     verbosity: &Verbosity,
     fix: bool,
     sq: &Sq)
-    -> Result<(usize, Vec<Signature>)>
+    -> (usize, Vec<Signature>)
 {
     let mut found_issues: usize = 0;
     macro_rules! diag {
@@ -261,7 +261,7 @@ fn lint_cert(
               cert.keyid().to_hex(), err);
         stats.certs_invalid += 1;
         stats.unfixed_issue += 1;
-        return Ok((found_issues, updates));
+        return (found_issues, updates);
     }
     let sp_sha1_vc = sp_sha1_vc.unwrap();
 
@@ -299,7 +299,7 @@ fn lint_cert(
 
         if sp_vc.is_err() {
             // Cases #1 and #2.  Nothing to do.
-           return Ok((found_issues, updates));
+           return (found_issues, updates);
         }
 
         // Dedup based on creation time and the reason
@@ -372,7 +372,7 @@ fn lint_cert(
 
             continue;
         }
-        return Ok((found_issues, updates));
+        return (found_issues, updates);
     }
 
 
@@ -387,14 +387,14 @@ fn lint_cert(
             // it is expired.  Invalid or expired, we
             // don't need to fix it.
             stats.certs_expired += 1;
-            return Ok((found_issues, updates));
+            return (found_issues, updates);
         }
         (Err(_), Ok(Err(_))) => {
             // SP+SHA1: Not alive, SP: Not alive.
             //
             // However you look at it, it's expired.
             stats.certs_expired += 1;
-            return Ok((found_issues, updates));
+            return (found_issues, updates);
         }
         (Err(_), Ok(Ok(_))) => {
             // SP+SHA1: Not alive, SP: Alive
@@ -649,7 +649,8 @@ fn lint_cert(
                   cert.keyid().to_hex(), err);
         }
     }
-    Ok((found_issues, updates))
+
+    (found_issues, updates)
 }
 
 pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
@@ -709,7 +710,7 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
     for cert in certs {
         let (_found_issues, updates)
             = lint_cert(&cert, sp, sp_sha1,reference_time, &mut stats,
-                        &verbosity, args.fix, &sq)?;
+                        &verbosity, args.fix, &sq);
         if updates.len() > 0 {
             let cert = cert.insert_packets(updates)?.0;
             if let Some(mut out) = out.as_mut() {
