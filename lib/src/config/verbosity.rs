@@ -35,6 +35,16 @@ impl Verbosity {
 
         [ Verbose, Default, Quiet ].into_iter()
     }
+
+    /// Returns whether the verbosity-level is quiet.
+    pub fn quiet(&self) -> bool {
+        matches!(self, Verbosity::Quiet)
+    }
+
+    /// Returns whether the verbosity-level is verbose.
+    pub fn verbose(&self) -> bool {
+        matches!(self, Verbosity::Verbose)
+    }
 }
 
 const VERBOSITY_MAP: &[(&str, Verbosity)] = &[
