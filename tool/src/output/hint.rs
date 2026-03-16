@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use std::io::Write;
 
 /// Formats a hint for the user.
+#[derive(Debug)]
 pub struct Hint {
     /// Whether to suppress printing the hint.
     quiet: bool,
@@ -54,6 +55,7 @@ impl Hint {
 }
 
 /// A structured command hint.
+#[derive(Debug)]
 pub struct Command {
     hint: Hint,
     args: Vec<(String, Option<String>)>,
