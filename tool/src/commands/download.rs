@@ -1,6 +1,5 @@
 /// Implementation of `sq download`
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::IsTerminal;
@@ -162,7 +161,7 @@ pub enum Error {
 
 impl Error {
     // Defines the order when displaying a list of `Error`s.
-    pub fn display_order(&self) -> u8 {
+    pub fn display_order(&self) -> usize {
         match self {
             Self::Download(_) => 1,
             Self::Internal(_) => 2,
@@ -171,26 +170,6 @@ impl Error {
         }
     }
 }
-
-impl Ord for Error {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.display_order().cmp(&other.display_order())
-    }
-}
-
-impl PartialOrd for Error {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Error {
-    fn eq(&self, other: &Self) -> bool {
-        self.display_order() == other.display_order()
-    }
-}
-
-impl Eq for Error {}
 
 // Spawn a task to download the `$url` to `$output` using `$http_client`.
 //
@@ -772,7 +751,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
             }
 
             if ! errors.is_empty() {
-                errors.sort();
+                errors.sort_by(|a, b| a.display_order().cmp(&b.display_order()));
                 for error in errors {
                     match error {
                         Error::Download(DataError {error}) => {
