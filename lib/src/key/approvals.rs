@@ -143,3 +143,20 @@ pub fn list(
 
     Ok(())
 }
+// XXX: Transitional helper
+/// Imports the certificate into the certificate store.
+// Note that the original sq.import_cert() returned a status, which we
+// do not need here.
+fn import_cert_stats(sequoia: &Sequoia, cert: Cert) -> Result<()> {
+    let fpr = cert.fingerprint();
+    let cert_store = sequoia.cert_store_or_else()?;
+
+    let stats = MergePublicCollectStats::new();
+    cert_store.update_by(Arc::new(LazyCert::from(cert)), &stats)
+        .with_context(|| {
+            format!("Failed to import {} into the certificate store",
+                    fpr)
+        })?;
+
+    Ok(())
+}
