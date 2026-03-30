@@ -1,4 +1,3 @@
-use std::fmt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -7,6 +6,8 @@ use std::sync::Arc;
 use termcolor::Color;
 
 use anyhow::Context;
+
+use derive_more::Display;
 
 use sequoia::openpgp;
 use openpgp::Result;
@@ -221,32 +222,26 @@ struct LintStats{
     unfixed_issue: usize,
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, Display)]
 enum LintType {
+    #[display("Invalid under all policies")]
     InvalidAll,
+    #[display("Invalid under the standard policy")]
     InvalidStandardPolicy,
+    #[display("Expired under the standard policy")]
     ExpiredStandardPolicy,
+    #[display("User ID protected by SHA-1")]
     SHA1UserID,
+    #[display("Binding signature uses SHA-1")]
     SHA1BindingSignature,
+    #[display("Backsig uses SHA-1")]
     SHA1Backsig,
+    #[display("Revocation certificate uses SHA-1")]
     SHA1RevocationCertificate,
+    #[display("Invalid backsig")]
     InvalidBacksig,
 }
 
-impl fmt::Display for LintType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            LintType::InvalidAll => write!(f, "Invalid under all policies"),
-            LintType::InvalidStandardPolicy => write!(f, "Invalid under the standard policy"),
-            LintType::ExpiredStandardPolicy => write!(f, "Expired under the standard policy"),
-            LintType::SHA1UserID => write!(f, "User ID protected by SHA-1"),
-            LintType::SHA1BindingSignature => write!(f, "Binding signature uses SHA-1"),
-            LintType::SHA1Backsig => write!(f, "Backsig uses SHA-1"),
-            LintType::SHA1RevocationCertificate => write!(f, "Revocation certificate uses SHA-1"),
-            LintType::InvalidBacksig => write!(f, "Invalid backsig"),
-        }
-    }
-}
 struct LintIssue {
     issue: LintType,
     message: String,
