@@ -24,6 +24,8 @@ fn main() {
     generate_man_pages(&mut sq).expect("can generate man pages");
 
     lint_help_texts(&sq).unwrap();
+
+    dump_build_config().unwrap();
 }
 
 /// Generates shell completions.
@@ -158,5 +160,39 @@ where
     let r = (fun1)(&path, c, &r)?;
     path.pop();
     Ok(r)
+}
+
+fn dump_build_config() -> Result<(), std::io::Error> {
+    let out_dir = std::env::var_os("OUT_DIR").unwrap();
+    let dest_path = std::path::Path::new(&out_dir).join("cargo_cfgs.rs");
+
+    let cargo_cfgs = vec![
+        "CARGO_CFG_TARGET_ARCH",
+        "CARGO_CFG_TARGET_FAMILY",
+        "CARGO_CFG_TARGET_OS",
+        "CARGO_CFG_TARGET_ENV",
+        "CARGO_CFG_TARGET_ABI",
+    ];
+
+    let key_values = cargo_cfgs.iter()
+        .map(|c| {
+            format!("(\"{}\".to_string(), \"{}\".to_string()),", c, match std::env::var(c) {
+                Ok(value) => value,
+                Err(_) => "unset".to_string()
+            })
+        })
+        .collect::<Vec<String>>()
+        .join("\n");
+
+    let content = format!("
+        pub fn cargo_cfgs() -> HashMap<String, String> {{
+            HashMap::from([{}])
+        }}
+    ", key_values);
+
+    let _ = std::fs::write(&dest_path, content)?;
+    println!("cargo::rerun-if-changed=build.rs");
+
+    Ok(())
 }
 
