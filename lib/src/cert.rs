@@ -280,7 +280,7 @@ pub enum CertProblem {
 // UsableCertError?
 pub struct CertError {
     /// The certificate.
-    pub cert: Cert,
+    pub cert: Box<Cert>,
 
     /// A not necessarily exhaustive list of the problems that the
     /// certificate has.

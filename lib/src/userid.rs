@@ -7,7 +7,7 @@ pub enum UserIDLint {
     /// Not UTF-8 Encoded.
     #[error("{:?} is not UTF-8 encoded",
             String::from_utf8_lossy(.0.value()))]
-    NotUTF8Encoded(UserID, #[source] std::str::Utf8Error),
+    NotUTF8Encoded(Box<UserID>, #[source] std::str::Utf8Error),
 
     /// Not in canonical form.
     ///
@@ -22,7 +22,7 @@ pub enum UserIDLint {
                             String::from_utf8_lossy(u.value()))
                 })
             .unwrap_or_else(|| "".to_string()))]
-    NotCanonical(UserID, Option<UserID>),
+    NotCanonical(Box<UserID>, Option<Box<UserID>>),
 
     /// Bare emails are technically in canonical form, but are not
     /// advisable.
@@ -33,7 +33,7 @@ pub enum UserIDLint {
     #[error("{:?} is a bare email address, try \"<{}>\"",
             String::from_utf8_lossy(.0.value()),
             String::from_utf8_lossy(.0.value()))]
-    BareEmail(UserID),
+    BareEmail(Box<UserID>),
 
     /// The name has excessive space characters at the beginning or
     /// end.
@@ -87,10 +87,10 @@ pub fn lint_userid(uid: &UserID)
 
     let map_err = |err: anyhow::Error| {
         if let Ok(err) = err.downcast::<std::str::Utf8Error>() {
-            return UserIDLint::NotUTF8Encoded(uid.clone(), err);
+            return UserIDLint::NotUTF8Encoded(Box::new(uid.clone()), err);
         }
 
-        UserIDLint::NotCanonical(uid.clone(), None)
+        UserIDLint::NotCanonical(Box::new(uid.clone()), None)
     };
 
     // Returning the name (or comment or email address) means
@@ -115,10 +115,10 @@ pub fn lint_userid(uid: &UserID)
     if &userid_canonical != uid {
         if email.map(|e| e.as_bytes()) == Some(&uid.value()) {
             // Bare email address.
-            return Err(UserIDLint::BareEmail(uid.clone()));
+            return Err(UserIDLint::BareEmail(Box::new(uid.clone())));
         } else {
             return Err(UserIDLint::NotCanonical(
-                uid.clone(), Some(userid_canonical)));
+                Box::new(uid.clone()), Some(Box::new(userid_canonical))));
         }
     }
 

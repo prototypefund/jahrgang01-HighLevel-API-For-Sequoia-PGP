@@ -343,7 +343,7 @@ impl Sequoia {
             Ok(key)
         } else {
             Err(CertError {
-                cert: ka.cert().clone(),
+                cert: Box::new(ka.cert().clone()),
                 problems: vec![
                     cert::CertProblem::MissingSecretKeyMaterial(
                         cert::problem::MissingSecretKeyMaterial {
@@ -401,7 +401,7 @@ impl Sequoia {
                     = cert.revocation_status(policy, self.time());
                 if let RevocationStatus::Revoked(sigs) = revocation_status {
                     return Err(CertError {
-                        cert: cert.clone(),
+                        cert: Box::new(cert.clone()),
                         problems: vec![
                             cert::CertProblem::CertRevoked(
                                 cert::problem::CertRevoked {
@@ -419,7 +419,7 @@ impl Sequoia {
                 Ok(vc) => vc,
                 Err(error) => {
                     return Err(CertError {
-                        cert: cert.clone(),
+                        cert: Box::new(cert.clone()),
                         problems: vec![
                             cert::CertProblem::CertInvalid(
                                 cert::problem::CertInvalid {
@@ -518,7 +518,7 @@ impl Sequoia {
                 };
 
                 return Err(CertError {
-                    cert: cert.clone(),
+                    cert: Box::new(cert.clone()),
                     problems: vec![
                         cert::CertProblem::NoUsableKeys(
                             cert::problem::NoUsableKeys {
@@ -530,7 +530,7 @@ impl Sequoia {
                 });
             } else {
                 return Err(CertError {
-                    cert: cert.clone(),
+                    cert: Box::new(cert.clone()),
                     problems,
                 });
             }
