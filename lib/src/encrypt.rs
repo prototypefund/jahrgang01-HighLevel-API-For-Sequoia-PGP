@@ -706,7 +706,7 @@ impl<'sequoia> Builder<'sequoia> {
                 = cert.revocation_status(sequoia.policy(), sequoia.time());
             if let RevocationStatus::Revoked(sigs) = revocation_status {
                 unusable_certs.push(cert::CertError {
-                    cert: cert.clone(),
+                    cert: Box::new(cert.clone()),
                     problems: vec![
                         cert::CertProblem::CertRevoked(
                             cert::problem::CertRevoked {
@@ -720,7 +720,7 @@ impl<'sequoia> Builder<'sequoia> {
                     Ok(vc_) => vc.push(vc_),
                     Err(err) => {
                         unusable_certs.push(cert::CertError {
-                            cert: cert.clone(),
+                            cert: Box::new(cert.clone()),
                             problems: vec![
                                 cert::CertProblem::CertInvalid(
                                     cert::problem::CertInvalid {
@@ -749,7 +749,7 @@ impl<'sequoia> Builder<'sequoia> {
                 }
                 Err(problems) => {
                     unusable_certs.push(cert::CertError {
-                        cert: vc.cert().clone(),
+                        cert: Box::new(vc.cert().clone()),
                         problems,
                     })
                 }
