@@ -1,6 +1,7 @@
+/// Implementation of `sq download`
+
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
 use std::io::IsTerminal;
 use std::io::Seek;
 use std::io::Write;
@@ -49,6 +50,8 @@ use crate::common::pki::output::list::ListContext;
 use crate::common::ui;
 use crate::output::verify::Stream;
 use crate::output::verify::VerifyContext;
+use crate::output::hint::Hint;
+use crate::output::hint::Command;
 
 // So we can deal with either named temp files or files.
 enum SomeFile {
@@ -99,6 +102,75 @@ impl SomeFile {
     }
 }
 
+/// A `DelayedHint` stores everything needed to build a `Hint`, so that
+/// definition of a `Hint` and it's display can be decoupled.
+#[derive(Debug)]
+pub struct DelayedHint {
+    msg: &'static str,
+    cmd: Command,
+}
+
+/// An error occurring early in the authentication of a signature file.
+/// At this point, a more elaborate report or hints are not present.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub struct AuthError {
+    error: anyhow::Error,
+}
+
+/// An error in the authentication process, it contains a report and
+/// additional hints.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error("Authentication error")]
+pub struct AuthErrorWithHint {
+    error: anyhow::Error,
+    hints: Vec<DelayedHint>,
+    report: Vec<u8>,
+}
+
+/// An error occurred while downloading a file (data or signature).
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub struct DataError {
+    error: anyhow::Error,
+}
+
+/// An internal error, which originates from the communication between
+/// the task downloading the signature file and the task doing the
+/// authentication.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub struct InternalError {
+    error: anyhow::Error,
+}
+
+/// The combined error.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error("combined error")]
+pub enum Error {
+    Download(DataError),
+    Internal(InternalError),
+    Authentication(AuthError),
+    AuthenticationWithHint(AuthErrorWithHint),
+}
+
+impl Error {
+    // Defines the order when displaying a list of `Error`s.
+    pub fn display_order(&self) -> usize {
+        match self {
+            Self::Download(_) => 1,
+            Self::Internal(_) => 2,
+            Self::Authentication(_) => 3,
+            Self::AuthenticationWithHint(_) => 4,
+        }
+    }
+}
+
 // Spawn a task to download the `$url` to `$output` using `$http_client`.
 //
 // This is a macro rather than a function due to lifetimes.
@@ -128,14 +200,17 @@ macro_rules! get {
                      Ok(file) => {
                          Ok(($rt, SomeFile::File((file, local_file_name))))
                      }
-                     Err(err) => Err(err.into()),
+                     Err(err) => Err(Error::Download(DataError {
+                        error: err.into()
+                     })),
                  }
              } else {
                  let mut bytes = 0;
                  let response = http_client.get(&url).send()
                      .await
                      .and_then(|r| r.error_for_status())
-                     .with_context(|| format!("Fetching {}", url))?;
+                     .with_context(|| format!("Fetching {}", url))
+                     .map_err(|e| { Error::Download(DataError { error: e }) })?;
 
                  let len = response.content_length();
                  if let Some(pb) = pb.upgrade() {
@@ -154,25 +229,37 @@ macro_rules! get {
                  while let Some(item) = stream.next().await {
                      let item = item.with_context(|| {
                          format!("Fetching {}", url)
-                     })?;
+                     })
+                     .map_err(|e| {
+                        Error::Download(DataError { error: e.into() }) })?;
+
                      output.write_all(item.as_ref()).with_context(|| {
                          format!("Writing to {}", file_name)
-                     })?;
+                     })
+                     .map_err(|e| {
+                        Error::Download(DataError { error: e.into() }) })?;
+
                      bytes += item.len();
                      pb.upgrade().map(|pb| pb.inc(item.len() as u64));
 
                      if let Some(limit) = limit {
                          if bytes > limit {
-                             return Err(anyhow::anyhow!(
+                             return Err(Error::Download(DataError {
+                                error: anyhow::anyhow!(
                                  "{} exceeded download limit size ({} bytes)",
-                                 url, limit));
+                                 url, limit)
+                             }));
                          }
                      }
                  }
 
-                 output.flush()?;
+                 if let Err(e) = output.flush() {
+                    return Err(Error::Download(DataError {
+                        error: e.into()
+                    }));
+                 }
 
-                 Ok::<_, anyhow::Error>(($rt, SomeFile::Temp(output)))
+                 Ok::<_, Error>(($rt, SomeFile::Temp(output)))
              }
          }
     }}
@@ -188,6 +275,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
     let (self_auth_designators, signer_designators, _with_passwords) =
         c.signers.partition(|signer| {
             matches!(signer, CertDesignator::Cert(_))
+            || matches!(signer, CertDesignator::File(_))
         });
 
     let signers =
@@ -207,6 +295,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
         }
     }
 
+    let verbose = sq.verbose();
 
     // Create the output file early.  Otherwise we may download a lot
     // of data and then fail to copy it.
@@ -318,14 +407,40 @@ pub fn dispatch(sq: Sq, c: download::Command)
 
             task_set.spawn_local_on(
                 async move {
-                    let (task, sig_file) = getter.await?;
+                    let (task, sig_file) = match getter.await {
+                        Ok((task, sig_file)) => (task, sig_file),
+                        Err(e) => {
+                            // An error occurred while downloading the
+                            // signature file. Tell the authentication
+                            // task to terminate.
+                            let _ = request_tx.send(None);
+                            let _ = response_rx.await;
+                            return Err(e);
+                        }
+                    };
 
                     // The processing is handled by the thread below.
-                    if request_tx.send(sig_file).is_err() {
-                        return Err(anyhow::anyhow!(
-                            "internal error: protocol violation"));
+                    if request_tx.send(Some(sig_file)).is_err() {
+                        return Err(Error::Internal(InternalError {
+                            error: anyhow::anyhow!(
+                            "protocol violation")}));
                     }
-                    let sig_file = response_rx.await??;
+                    let sig_file = match response_rx.await {
+                        Ok(Ok(Some(s))) => s,
+                        Ok(Err(e)) => {
+                            return Err(e);
+                        },
+                        Err(e) => {
+                            return Err(Error::Internal(InternalError {
+                                error: e.into(),
+                                }));
+                        },
+                        _ => {
+                            return Err(Error::Internal(InternalError {
+                                error: anyhow::anyhow!("protocol violation")}));
+                        }
+
+                    };
                     Ok((task, sig_file))
                 },
                 &requests);
@@ -340,26 +455,45 @@ pub fn dispatch(sq: Sq, c: download::Command)
                     let sq = sq_;
                     let signers = signers_;
                     let self_auth_signers = self_auth_signers_;
+                    let mut report: Vec<u8> = Vec::new();
+                    let mut hints: Vec<DelayedHint> = Vec::new();
 
-                    let mut sig_file = if let Ok(sig_file)
-                        = request_rx.blocking_recv()
-                    {
-                        sig_file
-                    } else {
-                        return Err(anyhow::anyhow!(
-                            "internal error: protocol violation"));
+                    let mut sig_file = match request_rx.blocking_recv() {
+                        Ok(Some(s)) => s,
+                        Ok(None) => { return Ok(None); },
+                        Err(e) => { return Err(Error::Internal(
+                            InternalError {
+                                error: anyhow::anyhow!( "{:#}", e)}));
+                        }
                     };
 
                     // Read the signature data and make sure we can
                     // authenticate at least one issuer's certificate.
-                    sig_file.as_mut().rewind()?;
-                    let mut ppr = PacketParser::from_reader(sig_file.as_ref())
-                        .context("Parsing detached signature: either the signature \
-                                  file does not actually contain an OpenPGP \
-                                  signature, or it is corrupted.")?;
+                    if let Err(e) = sig_file.as_mut().rewind() {
+                        return Err(Error::Authentication(AuthError {
+                            error: anyhow::anyhow!("{:#}", e)
+                             }));
+                    }
+                    let mut ppr = match PacketParser::from_reader(sig_file.as_ref()) {
+                        Ok(p) => p,
+                        Err(_e) => {
+                            return Err(Error::Authentication(AuthError {
+                            error: anyhow::anyhow!(
+                                "Parsing detached signature: either the signature \
+                                file does not actually contain an OpenPGP \
+                                signature, or it is corrupted.")
+                            }));
+                        }
+                    };
                     let mut signatures = Vec::new();
                     while let PacketParserResult::Some(pp) = ppr {
-                        let (packet, next_ppr) = pp.next()?;
+                        let (packet, next_ppr) = match pp.next() {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return Err(Error::Authentication(
+                                    AuthError { error: e.into() }));
+                            }
+                        };
                         ppr = next_ppr;
 
                         match packet {
@@ -368,17 +502,20 @@ pub fn dispatch(sq: Sq, c: download::Command)
                             }
                             Packet::Marker(_) => (),
                             _ => {
-                                return Err(anyhow::anyhow!(
+                                return Err(Error::Authentication(AuthError {
+                                    error: anyhow::anyhow!(
                                     "Signature file does not contain a detached \
                                      signature.  It includes a {}.",
-                                    packet.tag()));
+                                    packet.tag())}));
                             }
                         }
                     }
 
                     if signatures.is_empty() {
-                        return Err(anyhow::anyhow!(
-                            "Signature file does not contain any signatures."));
+                        return Err(Error::Authentication(AuthError {
+                            error: anyhow::anyhow!(
+                                "Signature file does not contain any signatures.")
+                            }));
                     }
 
                     let mut seen: BTreeMap<Fingerprint, Cert> = BTreeMap::new();
@@ -399,7 +536,8 @@ pub fn dispatch(sq: Sq, c: download::Command)
 
                                 if let Some(pb) = progress_bar.upgrade() {
                                     pb.suspend(|| {
-                                        weprintln!(
+                                        let _ = writeln!(
+                                            report,
                                             "Alleged signer {} is good listed.",
                                             cert.fingerprint());
                                     })
@@ -445,17 +583,18 @@ pub fn dispatch(sq: Sq, c: download::Command)
                                     if let Err(err) = authenticate
                                         .execute_stream(stream)
                                     {
-                                        weprintln!("Can't authenticate the \
-                                                    alleged signer:");
+                                        let _ = writeln!(report,
+                                            "Unauthenticated certificate of \
+                                            the alleged signer:");
                                         let _ = ui::emit_cert(
-                                            &mut io::stderr(),
+                                            &mut report,
                                             sq, &cert);
 
-                                        weprintln!(
-                                            initial_indent = " - ",
+                                        let _ = writeln!(
+                                            report,
                                             "{}",
                                             crate::one_line_error_chain(err));
-                                        weprintln!();
+                                        let _ = writeln!(report, "");
                                     } else {
                                         authenticated = true;
                                     }
@@ -479,16 +618,18 @@ pub fn dispatch(sq: Sq, c: download::Command)
                         }
 
                         if seen.is_empty() {
-                            weprintln!("We can't verify the signature, because \
-                                        we don't have certificates for any of \
-                                        the alleged signers:");
+                            let _ = writeln!(report,
+                                    "We can't verify the signature, because \
+                                    we don't have certificates for any of \
+                                    the alleged signers:");
                         } else {
-                            weprintln!("We can't verify the signature, because \
-                                        we can't authenticate any of the \
-                                        alleged signers:");
+                            let _ = writeln!(report,
+                                    "We can't verify the signature, because \
+                                    we can't authenticate any of the \
+                                    alleged signers:");
                         }
 
-                        weprintln!();
+                        let _ = writeln!(report, "");
                         let issuers = signatures.iter()
                             .flat_map(|sig| sig.get_issuers().into_iter())
                             .collect::<Vec<_>>();
@@ -496,7 +637,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
                             = key_handle_dealias(&issuers).collect::<Vec<_>>();
 
                         if issuers.is_empty() {
-                            weprintln!(initial_indent = " - ",
+                            let _ = writeln!(report,
                                        "No issuers (the signature may be \
                                        malformed)");
                         } else {
@@ -504,65 +645,75 @@ pub fn dispatch(sq: Sq, c: download::Command)
                             for issuer in issuers.iter() {
                                 if let KeyHandle::Fingerprint(fpr) = issuer {
                                     if let Some(cert) = seen.get(fpr) {
-                                        weprintln!(initial_indent = " - ",
-                                                   "{} {}",
+                                        let _ = writeln!(report,
+                                                   " - {} {}",
                                                   issuer,
                                                    sq.best_userid(cert, true)
                                                    .display());
                                     } else {
-                                        weprintln!(initial_indent = " - ",
-                                                   "{} (missing certificate)",
+                                        let _ = writeln!(report,
+                                                   " - {} (missing certificate)",
                                                    issuer);
                                         missing.push(issuer);
                                     }
                                 } else {
-                                    weprintln!(initial_indent = " - ",
-                                               "{} (missing certificate)",
+                                    let _ = writeln!(report,
+                                               " - {} (missing certificate)",
                                                issuer);
                                     missing.push(issuer);
                                 }
                             }
 
                             if ! missing.is_empty() {
-                                let mut hint = sq.hint(format_args!(
-                                    "Try searching public directories:"))
+                                let mut hint = Hint::new(false)
                                     .sq().arg("network").arg("search");
                                 for issuer in issuers.into_iter() {
                                     hint = hint.arg(issuer.to_string());
                                 }
-                                hint.done();
+                                hints.push(DelayedHint {
+                                    msg: "Try searching public directories:",
+                                    cmd: hint
+                                });
                             }
                             if let Some(issuer) = seen.keys().next() {
-                                sq.hint(format_args!(
-                                    "Verify that one of the certificates is \
-                                     authentic, and then link it:"))
-                                .sq().arg("pki").arg("link").arg("add")
-                                    .arg_value_hidden("--cert",
-                                                      issuer,
-                                                      "FINGERPRINT")
-                                    .done();
+                                let hint = Hint::new(false)
+                                    .sq().arg("pki").arg("link").arg("add")
+                                        .arg_value("--cert", issuer)
+                                        .arg("--all");
+                                hints.push(DelayedHint {
+                                    msg: "Verify that one of the certificates is \
+                                     authentic, and then link it:",
+                                    cmd: hint
+                                });
                             }
                         }
 
-                        return Err(anyhow::anyhow!("\
-                            Can't authenticate any of the alleged signers"));
+                        return Err(Error::AuthenticationWithHint(AuthErrorWithHint {
+                            error: anyhow::anyhow!("\
+                                Can't authenticate any of the alleged signers."),
+                            hints: hints,
+                            report: report
+                            }));
                     }
 
                     drop(ppr);
 
-                    Ok(sig_file)
+                    Ok(Some(sig_file))
                 })();
 
                 if let Err(result) = response_tx.send(result) {
                     // (send returns result on failure.)  We failed to
                     // return the result.  Don't make things worse by
                     // swallowing any error.
-                    if let Err(err) = result.as_ref() {
-                        crate::print_error_chain(&err);
-                    }
 
-                    Err(anyhow::anyhow!("Internal error: failed to return \
-                                         result to caller"))
+                    let cause = match result {
+                        Err(e) => format!("{:#}", e),
+                        _ => "unknown".to_string(),
+                    };
+
+                    Err(Error::Internal(InternalError {
+                        error: anyhow::anyhow!(
+                            "failed to return result to caller: {}", cause)}))
                 } else {
                     Ok(())
                 }
@@ -574,7 +725,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
         let (data_file, signature_file) = requests.block_on(&rt, async move {
             let mut data_file = None;
             let mut signature_file = None;
-            let mut errors: Vec<anyhow::Error> = Vec::new();
+            let mut errors = Vec::new();
 
             while let Some(result) = task_set.join_next().await {
                 match result {
@@ -592,32 +743,52 @@ pub fn dispatch(sq: Sq, c: download::Command)
                         task_set.abort_all();
                         // Ignore errors resulting from aborting tasks.
                         if ! err.is_cancelled() {
-                            errors.push(err.into());
+                            errors.push(Error::Internal(InternalError {
+                                error: err.into() }));
                         }
                     },
                 }
             }
 
-            let mut errors = errors.into_iter();
-            if let Some(err) = errors.next() {
-                eprintln!("Aborting download.");
-                std::iter::once(&err)
-                    .chain(errors.as_ref())
-                    .for_each(|e| eprintln!("- {:?}", e));
-
-                return Err(err);
+            if ! errors.is_empty() {
+                errors.sort_by(|a, b| a.display_order().cmp(&b.display_order()));
+                for error in errors {
+                    match error {
+                        Error::Download(DataError {error}) => {
+                            weprintln!("{:#}", error);
+                        },
+                        Error::Internal(InternalError {error}) => {
+                            if verbose {
+                                weprintln!("Internal error: {:#}", error);
+                            }
+                        },
+                        Error::Authentication(AuthError {error}) => {
+                            weprintln!("{:#}", error);
+                        },
+                        Error::AuthenticationWithHint(
+                            AuthErrorWithHint {error, hints, report}) => {
+                            weprintln!("{:#}", error);
+                            weprintln!("{}", String::from_utf8_lossy(
+                                &report[..]).to_string());
+                            for hint in hints {
+                                weprintln!("Hint: {}", hint.msg);
+                                hint.cmd.done();
+                            }
+                        }
+                    }
+                }
             }
 
             let data_file = if let Some(data_file) = data_file {
                 data_file
             } else {
                 return Err(anyhow::anyhow!(
-                    "Internal error while downloading data file"));
+                    "Download failed or aborted."));
             };
 
             if signature_url_.is_some() && signature_file.is_none() {
                 return Err(anyhow::anyhow!(
-                    "Internal error while downloading signature file"));
+                    "Cannot use the designated signature file"));
             }
 
             Ok::<_, anyhow::Error>((data_file, signature_file))
