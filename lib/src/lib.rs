@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
+    time::UNIX_EPOCH,
 };
 
 #[macro_use] mod log;
@@ -104,7 +105,10 @@ pub struct Sequoia {
 
     /// This will be set if the cert store has not been disabled, OR
     /// --keyring is passed.
-    cert_store: OnceLock<WotStore>,
+    ///
+    /// The u64 is the policy time (in seconds since the UNIX epoch)
+    /// of the WotStore.
+    cert_store: Mutex<Option<(u64, Arc<WotStore>)>>,
 
     /// Additional keyrings to read.
     keyrings: Vec<PathBuf>,
@@ -224,7 +228,7 @@ impl Sequoia {
     ///
     /// If the cert store is disabled, returns `Ok(None)`.  If it is not yet
     /// open, opens it.
-    pub fn cert_store(&self) -> Result<Option<&WotStore>> {
+    pub fn cert_store(&self) -> Result<Option<Arc<WotStore>>> {
         if self.no_rw_cert_store()
             && self.keyrings.is_empty()
         {
@@ -232,9 +236,26 @@ impl Sequoia {
             return Ok(None);
         }
 
-        if let Some(cert_store) = self.cert_store.get() {
-            // The cert store is already initialized, return it.
-            return Ok(Some(cert_store));
+        let mut cert_store = self.cert_store.lock().unwrap();
+        if let Some((current_secs, cs)) = cert_store.as_ref() {
+            // If the WotStore is out of date, then re-initialize it.
+            let now = self.time();
+            let now_secs = now.duration_since(UNIX_EPOCH)
+                .map(|t| t.as_secs())
+                .unwrap_or(0);
+            if now_secs == *current_secs {
+                // The cert store is already initialized for the
+                // current time, return it.
+                return Ok(Some(Arc::clone(&cs)));
+            } else {
+                // Re-initialize it.
+                let result = Arc::new(WotStore::from_store(
+                    Arc::clone(cs.store()),
+                    Box::new(self.policy().clone()) as Box::<dyn Policy>,
+                    now));
+                *cert_store = Some((now_secs, Arc::clone(&result)));
+                return Ok(Some(result));
+            }
         }
 
         let create_dirs = |path: &Path| -> Result<()> {
@@ -273,7 +294,7 @@ impl Sequoia {
         };
 
         // We need to initialize the cert store.
-        let mut cert_store = if ! self.no_rw_cert_store() {
+        let mut cs = if ! self.no_rw_cert_store() {
             // Open the cert-d.
 
             let path = self.cert_store_base()
@@ -327,7 +348,7 @@ impl Sequoia {
             return Err(err).context("Parsing keyrings");
         }
 
-        cert_store.add_backend(
+        cs.add_backend(
             Box::new(keyring),
             cert_store::AccessMode::Always);
 
@@ -337,19 +358,24 @@ impl Sequoia {
             .unwrap_or(false)
             && std::env::var("GNUPGHOME").is_err()
         {
-            if let Err(e) = crate::compat::sync_from_gnupg(self, &cert_store) {
+            if let Err(e) = crate::compat::sync_from_gnupg(self, &cs) {
                 self.warn(format_args!(
                     "Syncing state from GnuPG failed: {}", e));
             }
         }
 
-        let cert_store = WotStore::from_store(
-            cert_store, Box::new(self.policy().clone()) as Box::<dyn Policy>,
-            self.time());
+        let now = self.time();
+        let result = Arc::new(WotStore::from_store(
+            Arc::new(cs), Box::new(self.policy().clone()) as Box::<dyn Policy>,
+            now));
 
-        let _ = self.cert_store.set(cert_store);
+        let now_secs = now.duration_since(UNIX_EPOCH)
+            .map(|t| t.as_secs())
+            .unwrap_or(0);
 
-        Ok(Some(self.cert_store.get().expect("just configured")))
+        *cert_store = Some((now_secs, Arc::clone(&result)));
+
+        Ok(Some(result))
     }
 
     fn no_cert_store_err() -> errors::Error {
@@ -359,37 +385,21 @@ impl Sequoia {
     /// Returns the cert store.
     ///
     /// If the cert store is disabled, returns an error.
-    pub fn cert_store_or_else<'s>(&'s self) -> Result<&'s WotStore> {
-        self.cert_store().and_then(|cert_store| cert_store.ok_or_else(|| {
-            Self::no_cert_store_err().into()
-        }))
+    pub fn cert_store_or_else<'s>(&'s self) -> Result<Arc<WotStore>> {
+        self.cert_store()
+            .and_then(|cert_store| {
+                cert_store
+                    .ok_or_else(|| {
+                        Self::no_cert_store_err().into()
+                    })
+            })
     }
-
-    /// Returns a reference to the underlying certificate directory,
-    /// if it is configured.
-    ///
-    /// If the cert direcgory is disabled, returns an error.
-    pub fn certd_or_else(&self)
-        -> Result<&cert_store::store::certd::CertD<'static>>
-    {
-        const NO_CERTD_ERR: &str =
-            "A local trust root and other special certificates are \
-             only available when using an OpenPGP certificate \
-             directory";
-
-        let cert_store = self.cert_store_or_else()
-            .with_context(|| NO_CERTD_ERR.to_string())?;
-
-        cert_store.certd()
-            .ok_or_else(|| anyhow::anyhow!(NO_CERTD_ERR))
-    }
-
 
     /// Returns a web-of-trust query builder.
     ///
     /// The trust roots are already set appropriately.
     pub fn wot_query(&self)
-        -> Result<wot::NetworkBuilder<&WotStore>>
+        -> Result<wot::NetworkBuilder<Arc<WotStore>>>
     {
         let cert_store = self.cert_store_or_else()?;
         let network = wot::NetworkBuilder::rooted(cert_store,
@@ -401,47 +411,46 @@ impl Sequoia {
     /// root, if any.
     pub fn trust_roots(&self) -> Vec<Fingerprint> {
         let trust_root_local = self.trust_root_local.get_or_init(|| {
-            self.cert_store_or_else()
-                .ok()
-                .and_then(|cert_store| cert_store.certd())
-                .and_then(|certd| {
-                    match certd.certd().get(cert_store::store::openpgp_cert_d::TRUST_ROOT) {
-                        Ok(Some((_tag, cert_bytes))) => Some(cert_bytes),
-                        // Not found.
-                        Ok(None) => None,
-                        Err(err) => {
+            let cert_store = self.cert_store_or_else().ok()?;
+            let certd = cert_store.certd()?;
+
+            let cert_bytes = match certd.certd().get(cert_store::store::openpgp_cert_d::TRUST_ROOT) {
+                Ok(Some((_tag, cert_bytes))) => Some(cert_bytes),
+                // Not found.
+                Ok(None) => None,
+                Err(err) => {
+                    self.warn(format_args!(
+                        "Error looking up local trust root: {}", err));
+                    None
+                }
+            }?;
+
+            let cert = match RawCertParser::from_bytes(&cert_bytes[..]) {
+                Ok(mut parser) => {
+                    match parser.next() {
+                        Some(Ok(cert)) => Some(cert.fingerprint()),
+                        Some(Err(err)) => {
                             self.warn(format_args!(
-                                "Error looking up local trust root: {}", err));
+                                "Local trust root is corrupted: {}",
+                                err));
+                            None
+                        }
+                        None =>  {
+                            self.warn(format_args!(
+                                "Local trust root is corrupted: \
+                                 no data"));
                             None
                         }
                     }
-                })
-                .and_then(|cert_bytes| {
-                    match RawCertParser::from_bytes(&cert_bytes[..]) {
-                        Ok(mut parser) => {
-                            match parser.next() {
-                                Some(Ok(cert)) => Some(cert.fingerprint()),
-                                Some(Err(err)) => {
-                                    self.warn(format_args!(
-                                        "Local trust root is corrupted: {}",
-                                        err));
-                                    None
-                                }
-                                None =>  {
-                                    self.warn(format_args!(
-                                        "Local trust root is corrupted: \
-                                         no data"));
-                                    None
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            self.warn(format_args!(
-                                "Error parsing local trust root: {}", err));
-                            None
-                        }
-                    }
-                })
+                }
+                Err(err) => {
+                    self.warn(format_args!(
+                        "Error parsing local trust root: {}", err));
+                    None
+                }
+            };
+
+            cert
         });
 
         if let Some(trust_root_local) = trust_root_local {
@@ -598,7 +607,7 @@ impl Clock {
 
 /// A shorthand for our store type.
 type WotStore
-    = wot::store::CertStore<'static, 'static, cert_store::CertStore<'static>>;
+    = wot::store::CertStore<'static, 'static, Arc<cert_store::CertStore<'static>>>;
 
 /// The creation time for the trust root and intermediate CAs.
 ///
