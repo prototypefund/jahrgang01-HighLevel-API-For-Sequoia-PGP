@@ -60,16 +60,7 @@ pub fn certify_generated<P>(sequoia: &Sequoia, cert: &Cert, prompt: P)
 where
     P: prompt::Prompt,
 {
-    let hostname =
-        gethostname::gethostname().to_string_lossy().to_string();
-    let certd = sequoia.certd_or_else()?;
-
-    let (ca, _created) = certd.shadow_ca(
-        &format!("generated_on_{}", hostname),
-        true,
-        format!("Generated on {}", hostname),
-        1,
-        &[])?;
+    let ca = sequoia.shadow_ca_generated_on()?.into_cert();
 
     // let prompt = crate::common::password::Prompt::new(sequoia, true);
 
