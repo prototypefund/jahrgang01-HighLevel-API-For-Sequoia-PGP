@@ -10,6 +10,7 @@ pub mod vouch;
 use crate::cli;
 
 use crate::Sq;
+use crate::cli::types::Query;
 use crate::common::pki::output::list::ListContext;
 
 pub fn dispatch(sq: Sq, cli: cli::pki::Command, matches: &ArgMatches)
@@ -28,21 +29,22 @@ pub fn dispatch(sq: Sq, cli: cli::pki::Command, matches: &ArgMatches)
             assert_eq!(cert.len(), 1);
             assert_eq!(userid.len(), 1);
 
-            let list = sq.sequoia.list_builder(
-                cert.binding_query(userid))
+            let queries = cert.binding_query(userid);
+
+            let list = sq.sequoia.cert_list(
+                    queries.iter().map(|q| q.to_inner().clone()))
                 .gossip(*gossip)
                 .unusable(*unusable)
                 .certification_network(*certification_network)
-                .trust_amount(*trust_amount)
-                .report(true);
+                .trust_amount(*trust_amount);
 
             let stdout = &mut std::io::stdout();
 
             let stream = crate::common::pki::output::list::Stream::new(
-                &sq, list.params(), ListContext::PKI,
+                &sq, queries, list.params(), ListContext::PKI,
                 *show_paths, stdout);
 
-            list.execute_stream(stream)?
+            list.list(stream)?
         }
 
         // Find all authenticated bindings for a given User ID, list
@@ -53,20 +55,22 @@ pub fn dispatch(sq: Sq, cli: cli::pki::Command, matches: &ArgMatches)
         }) => {
             assert_eq!(userid.len(), 1);
 
-            let list = sq.sequoia.list_builder(userid.into())
+            let queries = Vec::<Query>::from(userid);
+
+            let list = sq.sequoia.cert_list(
+                    queries.iter().map(|q| q.to_inner().clone()))
                 .gossip(*gossip)
                 .unusable(*unusable)
                 .certification_network(*certification_network)
-                .trust_amount(*trust_amount)
-                .report(true);
+                .trust_amount(*trust_amount);
 
             let stdout = &mut std::io::stdout();
 
             let stream = crate::common::pki::output::list::Stream::new(
-                &sq, list.params(), ListContext::PKI,
+                &sq, queries, list.params(), ListContext::PKI,
                 *show_paths, stdout);
 
-            list.execute_stream(stream)?
+            list.list(stream)?
         }
 
         // Find and list all authenticated bindings for a given
@@ -77,20 +81,22 @@ pub fn dispatch(sq: Sq, cli: cli::pki::Command, matches: &ArgMatches)
         }) => {
             assert_eq!(cert.len(), 1);
 
-            let list = sq.sequoia.list_builder(cert.into())
+            let queries = Vec::<Query>::from(cert);
+
+            let list = sq.sequoia.cert_list(
+                    queries.iter().map(|q| q.to_inner().clone()))
                 .gossip(*gossip)
                 .unusable(*unusable)
                 .certification_network(*certification_network)
-                .trust_amount(*trust_amount)
-                .report(true);
+                .trust_amount(*trust_amount);
 
             let stdout = &mut std::io::stdout();
 
             let stream = crate::common::pki::output::list::Stream::new(
-                &sq, list.params(), ListContext::PKI,
+                &sq, queries, list.params(), ListContext::PKI,
                 *show_paths, stdout);
 
-            list.execute_stream(stream)?
+            list.list(stream)?
         }
 
         // Authenticates a given path.

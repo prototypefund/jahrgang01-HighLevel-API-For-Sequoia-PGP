@@ -34,13 +34,13 @@ use openpgp::parse::PacketParserResult;
 use openpgp::parse::Parse;
 use openpgp::types::KeyFlags;
 
-use sequoia::types::Query;
 use sequoia::types::TrustAmount;
 use sequoia::types::TrustThreshold;
 
 use crate::Result;
 use crate::Sq;
 use crate::cli::download;
+use crate::cli::types::Query;
 use crate::cli::types::cert_designator::CertDesignator;
 use crate::commands::network::CONNECT_TIMEOUT;
 use crate::commands::network::USER_AGENT;
@@ -424,26 +424,25 @@ pub fn dispatch(sq: Sq, c: download::Command)
                                         }
                                     }
 
-                                    let authenticate = sq.sequoia.list_builder(
-                                        vec![
-                                            Query::for_key_handle(
-                                                None, cert.key_handle())
-                                        ])
+                                    let queries = vec![
+                                        Query::for_key_handle(
+                                            None, cert.key_handle())
+                                    ];
+                                    let list = sq.sequoia.cert_list(
+                                        queries.iter().map(|q| q.to_inner().clone()))
                                         .gossip(false)
                                         .unusable(false)
                                         .certification_network(false)
-                                        .trust_amount(TrustAmount::Full)
-                                        .report(true);
+                                        .trust_amount(TrustAmount::Full);
 
                                     let stderr = &mut std::io::stderr();
 
                                     let stream = crate::common::pki::output::list::Stream::new(
-                                        &sq, authenticate.params(),
+                                        &sq, queries, list.params(),
                                         ListContext::Download,
                                         true, stderr);
 
-                                    if let Err(err) = authenticate
-                                        .execute_stream(stream)
+                                    if let Err(err) = list.list(stream)
                                     {
                                         weprintln!("Can't authenticate the \
                                                     alleged signer:");
@@ -454,7 +453,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
                                         weprintln!(
                                             initial_indent = " - ",
                                             "{}",
-                                            crate::one_line_error_chain(err));
+                                            crate::one_line_error_chain(anyhow::Error::from(err)));
                                         weprintln!();
                                     } else {
                                         authenticated = true;

@@ -1,6 +1,5 @@
 use typenum::Unsigned;
 
-use sequoia::types::Query;
 use sequoia::types::QueryKind;
 
 use crate::cli;
@@ -8,6 +7,7 @@ use cli::types::CertDesignators;
 use cli::types::cert_designator;
 use cli::types::userid_designator;
 use cli::types::UserIDDesignators;
+use cli::types::Query;
 
 impl<Arguments, Prefix, Options, Doc>
     CertDesignators<Arguments, Prefix, Options, Doc>
@@ -48,10 +48,7 @@ where
                     Grep(pattern) => QueryKind::Pattern(pattern.clone()),
                 };
 
-                Query {
-                    argument: Some(designator.argument::<Prefix>()),
-                    kind,
-                }
+                Query::for_kind(Some(designator.argument::<Prefix>()), kind)
             })
             .collect()
     }
@@ -115,12 +112,11 @@ where
         };
 
         vec![
-            Query {
-                argument: Some(format!("{} {}",
-                                       cert.argument::<Prefix>(),
-                                       userid.argument::<UserIDArguments>())),
-                kind,
-            }
+            Query::for_kind(
+                Some(format!("{} {}",
+                             cert.argument::<Prefix>(),
+                             userid.argument::<UserIDArguments>())),
+                kind),
         ]
     }
 }
@@ -135,6 +131,22 @@ where
         -> Vec<Query>
     {
         designators.cert_query(false)
+    }
+}
+
+impl<Arguments, Prefix, Options, Doc>
+    IntoIterator
+    for CertDesignators<Arguments, Prefix, Options, Doc>
+where
+    Arguments: typenum::Unsigned,
+    Prefix: cert_designator::ArgumentPrefix,
+{
+    type Item = Query;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter
+    {
+        Vec::<Query>::from(self).into_iter()
     }
 }
 
@@ -157,11 +169,25 @@ where
                     }
                 };
 
-                Query {
-                    argument: Some(designator.argument::<Arguments>()),
-                    kind,
-                }
+                Query::for_kind(
+                    Some(designator.argument::<Arguments>()),
+                    kind)
             })
             .collect()
+    }
+}
+
+impl<Arguments, Options, Documentation>
+    IntoIterator
+    for UserIDDesignators<Arguments, Options, Documentation>
+where
+    Arguments: typenum::Unsigned,
+{
+    type Item = Query;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter
+    {
+        Vec::<Query>::from(self).into_iter()
     }
 }

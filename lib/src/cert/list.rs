@@ -1,3 +1,127 @@
+//! Functionality for listing certificates.
+//!
+//! A Sequoia context usually includes a certificate store.
+//! [`Sequoia::cert_list`] enables the user to query the certificate
+//! store by fingerprint or by user ID.  A query matches on a binding,
+//! which is either a certificate and a user ID pair or a bare
+//! certificate.
+//!
+//! In additional to returning any matching certificates,
+//! [`Sequoia::cert_list`] also returns why a binding is considered
+//! authenticated.  By default, [`Sequoia::cert_list`] only matches on
+//! authenticated certificates.  However, setting the gossip flag
+//! (using [`Builder::gossip`]) changes it to return any matching
+//! bindings.
+//!
+//! If you are only looking up a certificate by its fingerprint, you
+//! should use [`Sequoia::lookup`], which is lighter weight.
+//!
+//! # Examples
+//!
+//! List all bindings that have an authenticated user ID that contain
+//! an email address with the specified domain.  (See [`Query`] for
+//! other types of queries.)
+//!
+//! ```
+//! use sequoia::Sequoia;
+//! use sequoia::types::Query;
+//! use sequoia::cert::list::Output;
+//! # use sequoia::prompt::Cancel;
+//!
+//! # fn main() -> sequoia::Result<()> {
+//! # let sq = Sequoia::builder().ephemeral()?.build()?;
+//! #
+//! # let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+//! #
+//! # // Generate a key and import it into the certificate store.
+//! # // This will marked it as a trusted introducer.
+//! # let alice = sq.key_generate()
+//! #     .email("alice@example.org")
+//! #     .without_password()
+//! #     .generate(Cancel::new(), None)
+//! #     .expect("can generate a key")
+//! #     .into_cert();
+//! #
+//! let mut output = Vec::new();
+//! sq.cert_list(Some(Query::domain("example.org")))
+//!     .list(&mut output)?;
+//! # let mut bindings = 0;
+//! for o in output {
+//!     if let Output::Binding(binding) = o {
+//!         eprintln!("{}, {:?} matches",
+//!                   binding.fingerprint,
+//!                   binding.userid
+//!                       .map(|u| {
+//!                           String::from_utf8_lossy(u.value()).to_string()
+//!                       })
+//!                       .unwrap_or_else(|| "<bare certificate>".into()));
+//! #       bindings += 1;
+//!     }
+//! }
+//! # assert_eq!(bindings, 1);
+//! # Ok(()) }
+//! ```
+//!
+//! The above example waits for all of the results and then displays
+//! them.  If the certificate store is very large, this can take a
+//! noticeable amount of time.  To display the results as they are
+//! returned, we can instead provide an implementation of [`Stream`],
+//! which is called with each result.
+//!
+//! ```
+//! use sequoia::Result;
+//! use sequoia::Sequoia;
+//! use sequoia::cert::list::Output;
+//! use sequoia::cert::list::Params;
+//! use sequoia::cert::list::Stream;
+//! use sequoia::types::Query;
+//! # use sequoia::prompt::Cancel;
+//!
+//! # fn main() -> sequoia::Result<()> {
+//! # let sq = Sequoia::builder().ephemeral()?.build()?;
+//! #
+//! # let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+//! #
+//! # // Generate a key and import it into the certificate store.
+//! # // This will marked it as a trusted introducer.
+//! # let alice = sq.key_generate()
+//! #     .email("alice@example.org")
+//! #     .without_password()
+//! #     .generate(Cancel::new(), None)
+//! #     .expect("can generate a key")
+//! #     .into_cert();
+//! #
+//! struct MyStream {
+//! #   bindings: usize,
+//! }
+//!
+//! impl Stream for MyStream {
+//!     fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+//!         if let Output::Binding(binding) = output {
+//!             eprintln!("{}, {:?} matches",
+//!                       binding.fingerprint,
+//!                       binding.userid
+//!                           .map(|u| {
+//!                               String::from_utf8_lossy(u.value()).to_string()
+//!                           })
+//!                           .unwrap_or_else(|| "<bare certificate>".into()));
+//! #           self.bindings += 1;
+//!         }
+//!
+//!         Ok(())
+//!     }
+//! }
+//!
+//! let mut my_stream = MyStream {
+//! #   bindings: 0,
+//! };
+//!
+//! sq.cert_list(Some(Query::domain("example.org")))
+//!     .list(&mut my_stream)?;
+//! # assert_eq!(my_stream.bindings, 1);
+//! # Ok(()) }
+//! ```
+
 use std::collections::BTreeSet;
 
 use anyhow::Context;
@@ -20,10 +144,14 @@ use cert_store::store::UserIDQueryParams;
 
 use crate::Result;
 use crate::Sequoia;
+use crate::SystemError;
 use crate::types::Query;
 use crate::types::QueryKind;
 use crate::types::Safe;
 use crate::types::TrustAmount;
+
+#[cfg(doc)]
+use crate::SequoiaBuilder;
 
 const TRACE: bool = false;
 
@@ -52,74 +180,114 @@ pub trait Stream {
     fn output(&mut self, params: &Params, output: Output) -> Result<()>;
 }
 
-/// A matching binding.
-///
-/// Note the binding is not necessarily authenticated.  You still
-/// need to check the aggregate trust amount.
-#[non_exhaustive]
-pub struct Binding {
-    /// The certificate.
-    pub fingerprint: Fingerprint,
-
-    /// The user ID.  This can be `None` when just authenticating a
-    /// certificate.  This happens when listing all certificates and
-    /// there is a certificate with no user IDs.
-    pub userid: Option<UserID>,
-
-    /// A set of paths that help authenticate the binding.
-    ///
-    /// If the set of paths are sufficient to authenticate the binding
-    /// at the required confidence level, then the set of paths may
-    /// not be exhaustive.
-    pub paths: Vec<(wot::Path, usize)>,
-
-    /// The aggregate trust amount across all paths.
-    ///
-    /// This excludes overlaps and as such may be less than simply
-    /// summing the trust amount of each individual path.
-    pub aggregate_trust_amount: usize,
+impl<T> Stream for Box<T>
+where
+    T: Stream + ?Sized
+{
+    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+        AsMut::as_mut(self).output(params, output)
+    }
 }
 
-#[non_exhaustive]
-pub struct Report {
-    /// A certificate for each of the specified trust roots could not
-    /// be found.
+impl<T> Stream for &mut T
+where
+    T: Stream + ?Sized
+{
+    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+        (*self).output(params, output)
+    }
+}
+
+/// Collects the output in the specified vector.
+impl Stream for &mut Vec<Output> {
+    fn output(&mut self, _params: &Params, output: Output) -> Result<()> {
+        self.push(output);
+        Ok(())
+    }
+}
+
+/// Discards the output.
+impl Stream for () {
+    fn output(&mut self, _params: &Params, _output: Output) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Data structures related to [`Output`].
+pub mod output {
+    use super::*;
+
+    /// A matching binding.
     ///
-    /// This is only included in the report if at least one query is
-    /// not match anything.
-    ///
-    /// Roots is a copy of the trust roots.
-    pub missing_trust_roots:
-        Option<(wot::Roots, Vec<(Fingerprint, anyhow::Error)>)>,
+    /// Note the binding is not necessarily authenticated.  You still
+    /// need to check the aggregate trust amount.
+    #[non_exhaustive]
+    #[derive(Debug)]
+    pub struct Binding {
+        /// The certificate.
+        pub fingerprint: Fingerprint,
 
-    /// Query lints.
-    pub query_lints: Vec<(Query, anyhow::Error)>,
+        /// The user ID.  This can be `None` when just authenticating a
+        /// certificate.  This happens when listing all certificates and
+        /// there is a certificate with no user IDs.
+        pub userid: Option<UserID>,
 
-    /// The number of bindings that match the query.
-    pub matching_bindings: usize,
+        /// A set of paths that help authenticate the binding.
+        ///
+        /// If the set of paths are sufficient to authenticate the binding
+        /// at the required confidence level, then the set of paths may
+        /// not be exhaustive.
+        pub paths: Vec<(wot::Path, usize)>,
 
-    /// The queries that didn't match any bindings in the certificate
-    /// store.
-    pub unsatisfied_queries: Vec<Query>,
+        /// The aggregate trust amount across all paths.
+        ///
+        /// This excludes overlaps and as such may be less than simply
+        /// summing the trust amount of each individual path.
+        pub aggregate_trust_amount: usize,
+    }
 
-    /// The number of bindings that match the query and could be
-    /// authenticated.
-    pub authenticated_bindings: usize,
+    #[non_exhaustive]
+    #[derive(Debug)]
+    pub struct Report {
+        /// A certificate for each of the specified trust roots could not
+        /// be found.
+        ///
+        /// This is only included in the report if at least one query did
+        /// not match anything.
+        ///
+        /// Roots is a copy of the trust roots.
+        pub missing_trust_roots:
+            Option<(wot::Roots, Vec<(Fingerprint, anyhow::Error)>)>,
 
-    /// The number of matching bindings that were not considered
-    /// because they are unusable.
-    ///
-    /// See [`Builder::unusable`] for an explanation of
-    /// unusable bindings.
-    pub unusable_bindings: usize,
+        /// Query lints.
+        pub query_lints: Vec<(Query, anyhow::Error)>,
 
-    /// The number of matching bindings that were not considered
-    /// because they could not be authenticated at the specified
-    /// level.
-    ///
-    /// When gossip mode is enabled, all bindings are considered
-    /// authenticated at the specified level and this will be 0.
-    pub unauthenticated_bindings: usize,
+        /// The number of bindings that match the query.
+        pub matching_bindings: usize,
+
+        /// The queries that didn't match any bindings in the certificate
+        /// store.
+        pub unsatisfied_queries: Vec<Query>,
+
+        /// The number of bindings that match the query and could be
+        /// authenticated.
+        pub authenticated_bindings: usize,
+
+        /// The number of matching bindings that were not considered
+        /// because they are unusable.
+        ///
+        /// See [`Builder::unusable`] for an explanation of
+        /// unusable bindings.
+        pub unusable_bindings: usize,
+
+        /// The number of matching bindings that were not considered
+        /// because they could not be authenticated at the specified
+        /// level.
+        ///
+        /// When gossip mode is enabled, all bindings are considered
+        /// authenticated at the specified level and this will be 0.
+        pub unauthenticated_bindings: usize,
+    }
 }
 
 /// The variants of this enum are the different types of output that
@@ -135,7 +303,7 @@ pub enum Output {
     ///
     /// Note the binding is not necessarily authenticated.  You still
     /// need to check the aggregate trust amount.
-    Binding(Binding),
+    Binding(output::Binding),
 
     /// All of the bindings that will be returned have been returned.
     ///
@@ -145,50 +313,17 @@ pub enum Output {
     /// A report about the operation.
     ///
     /// The report includes lints and statistics that are collected
-    /// during the operation.  A report is not generated by default.
-    Report(Report),
+    /// during the operation.
+    Report(output::Report),
 }
 
 impl Sequoia {
     /// List bindings.
     ///
     /// See [`Builder`] for details.
-    ///
-    /// Using `Builder`, it is also possible to stream the
-    /// results.
-    pub fn list<Q>(&self, queries: Vec<Q>)
-        -> Result<Vec<Binding>>
+    pub fn cert_list<I>(&self, queries: I) -> Builder<'_>
     where
-        Q: Into<Query>,
-    {
-        struct S {
-            output: Vec<Binding>,
-        }
-        impl Stream for &mut S {
-            fn output(&mut self, _params: &Params, output: Output)
-                -> Result<()>
-            {
-                match output {
-                    Output::Binding(binding) => self.output.push(binding),
-                    _ => (),
-                }
-
-                Ok(())
-            }
-        }
-
-        let mut s = S { output: Vec::new() };
-
-        self.list_builder(queries).execute_stream(&mut s)?;
-
-        Ok(s.output)
-    }
-
-    /// Returns a builder that can be used to control
-    /// `Sequoia::list`'s behavior.
-    pub fn list_builder<Q>(&self, queries: Vec<Q>) -> Builder<'_>
-    where
-        Q: Into<Query>,
+        I: IntoIterator<Item=Query>,
     {
         let queries: Vec<Query>
             = queries.into_iter().map(|q| q.into()).collect();
@@ -201,15 +336,106 @@ impl Sequoia {
                 unusable: false,
                 certification_network: false,
                 trust_amount: None,
-                report: false,
             }
         }
     }
 }
 
+/// Data structures related to [`Error`].
+///
+/// The errors are divided into categories, and the categories contain
+/// more precise errors.  In this way, if you match on a category, and
+/// a new error is added you can still react.
+pub mod error {
+    /// The argument is not a valid email address.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug)]
+    #[error("{:?} does not appear to be an email address", .email)]
+    pub struct InvalidEmail {
+        pub email: String,
+    }
+
+    /// The argument is not a valid domain name.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug)]
+    #[error("{:?} does not appear to be a domain name", .domain)]
+    pub struct InvalidDomain {
+        pub domain: String,
+        #[source]
+        pub error: anyhow::Error,
+    }
+
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug)]
+    pub enum ArgumentError {
+        #[error(transparent)]
+        InvalidEmail(InvalidEmail),
+
+        #[error(transparent)]
+        InvalidDomain(InvalidDomain),
+
+        #[error(transparent)]
+        Other(anyhow::Error),
+    }
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug)]
+    pub enum OperationalError {
+        #[error(transparent)]
+        Other(anyhow::Error),
+    }
+}
+
+/// Errors related to generating a certificate.
+///
+/// Errors are divided into categories and each category contains more
+/// precise errors.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub enum Error {
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    ArgumentError(#[from] error::ArgumentError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    #[error(transparent)]
+    SystemError(#[from] SystemError),
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[error(transparent)]
+    OperationalError(#[from] error::OperationalError),
+
+    /// If [`Stream::output`] returns an error, it is propagated here.
+    StreamOutputError(anyhow::Error),
+}
+
 /// Parameters to the list function.
 ///
-/// The parameters passed to [`Sequoia::list`].
+/// The parameters passed to [`Sequoia::cert_list`].
 pub struct Params<'a> {
     sequoia: &'a Sequoia,
     queries: Vec<Query>,
@@ -217,7 +443,6 @@ pub struct Params<'a> {
     unusable: bool,
     certification_network: bool,
     trust_amount: Option<TrustAmount<usize>>,
-    report: bool,
 }
 
 impl<'a> Params<'a> {
@@ -261,13 +486,6 @@ impl<'a> Params<'a> {
     /// information.
     pub fn trust_amount(&self) -> Option<TrustAmount<usize>> {
         self.trust_amount.clone()
-    }
-
-    /// Returns whether a report will be generated.
-    ///
-    /// See [`Output::Report`] for more information.
-    pub fn report(&self) -> bool {
-        self.report
     }
 }
 
@@ -364,17 +582,6 @@ impl<'a> Builder<'a> {
         self
     }
 
-    /// Sets whether a report will be generated at the end of the
-    /// operation.
-    ///
-    /// The report includes lints and some statistics.  See
-    /// [`Output::Report`] for more details of what is returned.  This
-    /// is disabled by default.
-    pub fn report(mut self, report: bool) -> Self {
-        self.params.report = report;
-        self
-    }
-
     /// Returns the parameters.
     ///
     /// This is useful for examining the builder's configuration.
@@ -382,29 +589,22 @@ impl<'a> Builder<'a> {
         &self.params
     }
 
-    /// Execute authenticate with the configured parameters.
-    pub fn execute<O>(self) -> Result<Vec<Output>>
-    {
-        struct S {
-            output: Vec<Output>,
-        }
-        impl Stream for &mut S {
-            fn output(&mut self, _params: &Params, output: Output)
-                -> Result<()>
-            {
-                self.output.push(output);
-                Ok(())
-            }
-        }
-
-        let mut s = S { output: Vec::new() };
-        self.execute_stream(&mut s)?;
-
-        Ok(s.output)
-    }
-
-    /// Execute authenticate with the configured parameters.
-    pub fn execute_stream<S>(&self, mut stream: S) -> Result<()>
+    /// List matching certificates.
+    ///
+    /// Unless `gossip` has been enabled, queries against user IDs
+    /// only match authenticated user IDs.  That is, if you search for
+    /// `alice@example.org`, a certificate with that user ID will only
+    /// be returned if the user ID can be authenticated.
+    ///
+    /// Note: authenticated user IDs do not need to be self-signed; a
+    /// user ID is considered authenticated if there is sufficient
+    /// evidence that the user ID should be associated with the
+    /// certificate.  This is computed using the web of trust.
+    ///
+    /// Returns an error if the cert store was disabled (see
+    /// [`SequoiaBuilder::cert_store_path`]) and no keyrings were
+    /// added (see [`SequoiaBuilder::add_keyring`]).
+    pub fn list<S>(self, mut stream: S) -> Result<(), Error>
     where
         S: Stream,
     {
@@ -415,7 +615,6 @@ impl<'a> Builder<'a> {
             unusable,
             certification_network,
             trust_amount,
-            report,
         } = &self.params;
 
         tracer!(TRACE, "authenticate");
@@ -431,7 +630,7 @@ impl<'a> Builder<'a> {
         let return_all = queries.iter().any(|q| matches!(q.kind, QueryKind::All));
 
         // Build the network.
-        let cert_store = sequoia.cert_store_or_else()?;
+        let cert_store = sequoia.cert_store_or_else().map_err(sys!())?;
         if return_all {
             cert_store.precompute();
         }
@@ -533,14 +732,18 @@ impl<'a> Builder<'a> {
                     let userid_check = UserID::from(format!("<{}>", email));
                     if let Ok(Some(email_check)) = userid_check.email() {
                         if email != email_check {
-                            return Err(anyhow::anyhow!(
-                                "{:?} does not appear to be an email address",
-                                email));
+                            return Err(Error::ArgumentError(
+                                error::ArgumentError::InvalidEmail(
+                                    error::InvalidEmail {
+                                        email: email.to_owned(),
+                                    })));
                         }
                     } else {
-                        return Err(anyhow::anyhow!(
-                            "{:?} does not appear to be an email address",
-                            email));
+                        return Err(Error::ArgumentError(
+                            error::ArgumentError::InvalidEmail(
+                                error::InvalidEmail {
+                                    email: email.to_owned(),
+                                })));
                     }
 
                     // Now, iterate over all of the certifications of the target,
@@ -596,7 +799,15 @@ impl<'a> Builder<'a> {
                     {
                         t!("Authenticating domain {}", pattern);
 
-                        let domain = UserIDQueryParams::is_domain(pattern)?;
+                        let domain = UserIDQueryParams::is_domain(pattern)
+                            .map_err(|err| {
+                                Error::ArgumentError(
+                                    error::ArgumentError::InvalidDomain(
+                                        error::InvalidDomain {
+                                            domain: pattern.to_owned(),
+                                            error: err,
+                                        }))
+                            })?;
                         let mut query_params = UserIDQueryParams::new();
                         query_params.set_email(true)
                             .set_anchor_start(false);
@@ -803,7 +1014,8 @@ impl<'a> Builder<'a> {
         let mut lints: Vec<(Option<anyhow::Error>, bool, &[usize])>
             = Vec::with_capacity(queries.len());
 
-        stream.output(&self.params, Output::StartOfBindings)?;
+        stream.output(&self.params, Output::StartOfBindings)
+            .map_err(|err| Error::StreamOutputError(err))?;
 
         for (fingerprint, userid, cert_authenticated, i) in bindings.iter() {
             if let Some(userid) = userid {
@@ -891,12 +1103,14 @@ impl<'a> Builder<'a> {
                 } else {
                     vec![]
                 };
-                stream.output(&self.params, Output::Binding(Binding {
-                    fingerprint: fingerprint.clone(),
-                    userid: Some(userid.clone()),
-                    paths: paths,
-                    aggregate_trust_amount: aggregated_amount,
-                }))?;
+                stream.output(
+                    &self.params, Output::Binding(output::Binding {
+                        fingerprint: fingerprint.clone(),
+                        userid: Some(userid.clone()),
+                        paths: paths,
+                        aggregate_trust_amount: aggregated_amount,
+                    }))
+                    .map_err(|err| Error::StreamOutputError(err))?;
             } else {
                 // A certificate with no User ID bindings.
                 if gossip || *cert_authenticated {
@@ -909,12 +1123,14 @@ impl<'a> Builder<'a> {
                         }
                     }
 
-                    stream.output(&self.params, Output::Binding(Binding {
-                        fingerprint: fingerprint.clone(),
-                        userid: None,
-                        paths: vec![],
-                        aggregate_trust_amount: 0,
-                    }))?;
+                    stream.output(
+                        &self.params, Output::Binding(output::Binding {
+                            fingerprint: fingerprint.clone(),
+                            userid: None,
+                            paths: vec![],
+                            aggregate_trust_amount: 0,
+                        }))
+                        .map_err(|err| Error::StreamOutputError(err))?;
                     bindings_authenticated += 1;
                 } else {
                     t!("Skipping {}: no user IDs", fingerprint);
@@ -927,7 +1143,8 @@ impl<'a> Builder<'a> {
             }
         }
 
-        stream.output(&self.params, Output::EndOfBindings)?;
+        stream.output(&self.params, Output::EndOfBindings)
+            .map_err(|err| Error::StreamOutputError(err))?;
 
         let mut unsatisfied = Vec::new();
         let mut unsatisfied_lints = Vec::new();
@@ -940,10 +1157,6 @@ impl<'a> Builder<'a> {
 
             unsatisfied.push(query.clone());
             t!("Query {:?} is unsatisified", query);
-
-            if ! report {
-                continue;
-            }
 
             for (ref mut lint, for_cert, is) in lints.iter_mut() {
                 if ! gossip && *for_cert {
@@ -971,7 +1184,7 @@ impl<'a> Builder<'a> {
 
         // See if the trust roots exist.
         let mut missing_trust_roots = Vec::new();
-        if report && ! unsatisfied.is_empty() {
+        if ! unsatisfied.is_empty() {
             for r in n.roots().iter() {
                 let fpr = r.fingerprint();
                 if let Err(err) = n.lookup_synopsis_by_fpr(&fpr) {
@@ -983,10 +1196,8 @@ impl<'a> Builder<'a> {
         let bindings_not_authenticated
             = bindings.len() - bindings_authenticated - bindings_unusable;
 
-        let unsatisfied_count = unsatisfied.len();
-
-        if report {
-            stream.output(&self.params, Output::Report(Report {
+        stream.output(
+            &self.params, Output::Report(output::Report {
                 missing_trust_roots: if ! unsatisfied.is_empty() {
                     Some((n.roots().clone(), missing_trust_roots))
                 } else {
@@ -994,40 +1205,376 @@ impl<'a> Builder<'a> {
                 },
                 query_lints: unsatisfied_lints,
                 matching_bindings: bindings.len(),
-                unsatisfied_queries: unsatisfied,
+                unsatisfied_queries: unsatisfied.clone(),
                 authenticated_bindings: bindings_authenticated,
                 unusable_bindings: bindings_unusable,
                 unauthenticated_bindings: bindings_not_authenticated
-            }))?;
+            }))
+            .map_err(|err| Error::StreamOutputError(err))?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::BTreeSet;
+
+    use crate::prompt::Cancel;
+
+    fn check(sequoia: &Sequoia,
+             output: Vec<Output>,
+             expected_certs: &[(Fingerprint, Option<&str>, usize)])
+    {
+        let local_trust_root = sequoia.local_trust_root()
+            .expect("have local trust root")
+            .fingerprint();
+        let generated_cert = sequoia.shadow_ca_generated_on()
+            .expect("have generate on")
+            .fingerprint();
+
+        let mut saw_start_of_bindings = false;
+        let mut saw_end_of_bindings = false;
+        let mut saw_report = false;
+
+        let expected_certs = BTreeSet::from_iter(
+            expected_certs
+                .into_iter()
+                .map(|(fingerprint, userid, trust_amount)| {
+                    (fingerprint.clone(),
+                     userid.as_ref().map(|u| UserID::from(*u)),
+                     *trust_amount)
+                }));
+        let mut got_certs = BTreeSet::new();
+
+        let mut binding_count = 0;
+
+        eprintln!("Start of cert list");
+        for o in output.iter() {
+            match o {
+                Output::StartOfBindings => {
+                    eprintln!("- Start of bindings");
+                    assert!(! saw_start_of_bindings);
+                    assert!(! saw_end_of_bindings);
+                    assert!(! saw_report);
+                    saw_start_of_bindings = true;
+                }
+                Output::Binding(binding) => {
+                    eprintln!("- Binding: {}, {}, {}",
+                              binding.fingerprint,
+                              binding.userid
+                                  .as_ref()
+                                  .map(|userid| {
+                                      String::from_utf8_lossy(userid.value())
+                                          .to_string()
+                                  })
+                                  .unwrap_or_else(|| "<none>".into()),
+                              binding.aggregate_trust_amount);
+                    assert!(saw_start_of_bindings);
+                    assert!(! saw_end_of_bindings);
+                    assert!(! saw_report);
+
+                    if binding.fingerprint == local_trust_root {
+                        eprintln!("  (local trust root; skipping)");
+                    } else if binding.fingerprint == generated_cert {
+                        eprintln!("  (generated cert; skipping)");
+                    } else {
+                        got_certs.insert(
+                            (binding.fingerprint.clone(),
+                             binding.userid.clone(),
+                             binding.aggregate_trust_amount));
+                    }
+
+                    binding_count += 1;
+                }
+                Output::EndOfBindings => {
+                    eprintln!("- End of bindings");
+                    assert!(saw_start_of_bindings);
+                    assert!(! saw_end_of_bindings);
+                    assert!(! saw_report);
+                    saw_end_of_bindings = true;
+                }
+                Output::Report(report) => {
+                    eprintln!("- Report");
+                    assert!(saw_start_of_bindings);
+                    assert!(saw_end_of_bindings);
+                    assert!(! saw_report);
+                    saw_report = true;
+
+                    // If gossip is true, then not all returned
+                    // bindings will be authenticated.
+                    assert!(report.authenticated_bindings <= binding_count);
+                }
+            }
+        }
+        eprintln!("End of cert list");
+
+        assert!(saw_start_of_bindings);
+        assert!(saw_end_of_bindings);
+        assert!(saw_report);
+
+        let missing = expected_certs.difference(&got_certs)
+            .collect::<Vec<_>>();
+        if missing.len() > 0 {
+            eprintln!("{} missing bindings:", missing.len());
+            for (fingerprint, userid, aggregate_trust_amount) in missing.iter() {
+                eprintln!("  - {}, {}, {}",
+                          fingerprint,
+                          userid
+                              .as_ref()
+                              .map(|userid| {
+                                  String::from_utf8_lossy(userid.value())
+                                      .to_string()
+                              })
+                              .unwrap_or_else(|| "<none>".into()),
+                          aggregate_trust_amount);
+            }
+        }
+        let unexpected = got_certs.difference(&expected_certs)
+            .collect::<Vec<_>>();
+        if unexpected.len() > 0 {
+            eprintln!("{} unexpected bindings:", unexpected.len());
+            for (fingerprint, userid, aggregate_trust_amount) in unexpected.iter() {
+                eprintln!("  - {}, {}, {}",
+                          fingerprint,
+                          userid
+                              .as_ref()
+                              .map(|userid| {
+                                  String::from_utf8_lossy(userid.value())
+                                      .to_string()
+                              })
+                              .unwrap_or_else(|| "<none>".into()),
+                          aggregate_trust_amount);
+            }
+        }
+        assert_eq!(missing.len(), 0);
+        assert_eq!(unexpected.len(), 0);
+    }
+
+    #[test]
+    fn cert_list_empty() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let mut output = Vec::new();
+        sq.cert_list(std::iter::empty())
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output, &[]);
+
+        let mut output = Vec::new();
+        sq.cert_list(std::iter::empty())
+            .gossip(true)
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output, &[]);
+    }
+
+    #[test]
+    fn cert_list_generated() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        // Generate a key and import it into the certificate store.
+        // This will marked it as a trusted introducer.
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        let mut output = Vec::new();
+        sq.cert_list(std::iter::empty())
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output,
+              &[(alice.fingerprint(), Some("<alice@example.org>"), 120)]);
+
+        // In gossip mode, we don't stop at 120.  It will also get 1
+        // point of trust amount from the "Generated on host" shadow
+        // CA.
+        let mut output = Vec::new();
+        sq.cert_list(std::iter::empty())
+            .gossip(true)
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output,
+              &[(alice.fingerprint(), Some("<alice@example.org>"), 121)]);
+    }
+
+
+    #[test]
+    fn cert_list_imported() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let local_trust_root = sq.local_trust_root()
+            .expect("have local trust root")
+            .to_cert()
+            .expect("local trust root is valid")
+            .clone();
+
+        // Generate a key, manually import it into the certificate
+        // store, and manually mark it as a trusted introducer.
+        let gen = |email: &str, certifier: Option<(&Cert, u8, u8)>|
+        {
+            let cert = sq.key_generate()
+                .email(email)
+                .without_password()
+                .generate(Cancel::new(), Some((&mut std::io::sink(), &mut std::io::sink())))
+                .expect("can generate a key")
+                .into_cert();
+
+            let mut stats = Default::default();
+            sq.key_import()
+                .import_key(cert.clone(), &mut stats)
+                .expect("can import key");
+
+            if let Some((certifier, trust_depth, trust_amount)) = certifier {
+                sq.pki_certify()
+                    .trust_depth(trust_depth)
+                    .trust_amount(trust_amount)
+                    .certify(&certifier,
+                             &cert,
+                             &[UserID::from(format!("<{}>", email))],
+                             (),
+                             Cancel::new(),
+                             None)
+                    .expect("can certify");
+            }
+
+            cert
+        };
+
+        let alice = gen("alice@example.org", Some((&local_trust_root, 1, 120)));
+        let alice_binding
+            = (alice.fingerprint(), Some("<alice@example.org>"), 120);
+
+        let bob = gen("bob@example.org", Some((&alice, 1, 120)));
+        let bob_binding
+            = (bob.fingerprint(), Some("<bob@example.org>"), 120);
+
+        let carol = gen("carol@example.org", Some((&bob, 0, 120)));
+        let carol_binding
+            = (carol.fingerprint(), Some("<carol@example.org>"), 0);
+
+        let dave = gen("dave@example.org", None);
+        let dave_binding
+            = (dave.fingerprint(), Some("<dave@example.org>"), 0);
+
+        // List authenticated bindings.
+        let mut output = Vec::new();
+        sq.cert_list(std::iter::empty())
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output,
+              &[
+                  alice_binding.clone(),
+                  bob_binding.clone(),
+              ]);
+
+        // List all bindings.
+        let mut output = Vec::new();
+        sq.cert_list(std::iter::empty())
+            .gossip(true)
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output,
+              &[
+                  alice_binding.clone(),
+                  bob_binding.clone(),
+                  carol_binding.clone(),
+                  dave_binding.clone(),
+              ]);
+
+        // List individual bindings in different ways.
+        for binding in [
+            &alice_binding,
+            &bob_binding,
+            &carol_binding,
+            &dave_binding,
+        ] {
+            // By unauthenticated certificate.
+            let mut output = Vec::new();
+            sq.cert_list(
+                Some(Query::unauthenticated_cert(binding.0.clone().into())))
+                .list(&mut output)
+                .expect("ok");
+            if binding.2 >= 120 {
+                check(&sq, output, &[ binding.clone(), ]);
+            } else {
+                check(&sq, output, &[ ]);
+            }
+
+            let mut output = Vec::new();
+            sq.cert_list(
+                Some(Query::unauthenticated_cert(binding.0.clone().into())))
+                .gossip(true)
+                .list(&mut output)
+                .expect("ok");
+            check(&sq, output, &[ binding.clone(), ]);
+
+            // By authenticated certificate.
+            let mut output = Vec::new();
+            sq.cert_list(
+                Some(Query::authenticated_cert(binding.0.clone().into())))
+                .list(&mut output)
+                .expect("ok");
+            check(&sq, output, &[ binding.clone(), ]);
+
+            let mut output = Vec::new();
+            sq.cert_list(
+                Some(Query::authenticated_cert(binding.0.clone().into())))
+                .gossip(true)
+                .list(&mut output)
+                .expect("ok");
+            check(&sq, output, &[ binding.clone(), ]);
+
+            // By user ID.
+            if let Some(userid) = binding.1 {
+                let mut output = Vec::new();
+                sq.cert_list(
+                    Some(Query::userid(userid)))
+                    .list(&mut output)
+                    .expect("ok");
+                if binding.2 >= 120 {
+                    check(&sq, output, &[ binding.clone(), ]);
+                } else {
+                    check(&sq, output, &[ ]);
+                }
+
+                let mut output = Vec::new();
+                sq.cert_list(
+                    Some(Query::userid(userid)))
+                    .gossip(true)
+                    .list(&mut output)
+                    .expect("ok");
+                check(&sq, output, &[ binding.clone(), ]);
+            }
         }
 
-        if unsatisfied_count == 1 {
-            if gossip {
-                if queries.len() == 1 {
-                    Err(anyhow::anyhow!("No bindings match the query."))
-                } else {
-                    Err(anyhow::anyhow!("No bindings match one of the queries."))
-                }
-            } else {
-                if queries.len() == 1 {
-                    Err(anyhow::anyhow!(
-                        "No bindings matching the query could be authenticated."))
-                } else {
-                    Err(anyhow::anyhow!(
-                        "No bindings matching one of the queries could be authenticated."))
-                }
-            }
-        } else if unsatisfied_count > 1 {
-            if gossip {
-                Err(anyhow::anyhow!("No bindings match {} of the queries.",
-                                    unsatisfied_count))
-            } else {
-                Err(anyhow::anyhow!(
-                    "No bindings matching {} of the queries could be authenticated.",
-                    unsatisfied_count))
-            }
-        } else {
-            Ok(())
-        }
+        // And queries that don't match anything.
+        let mut output = Vec::new();
+        sq.cert_list(
+            Some(Query::unauthenticated_cert(
+                "012345678901234567890123456789".parse().expect("valid"))))
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output, &[ ]);
+
+        let mut output = Vec::new();
+        sq.cert_list(
+            Some(Query::authenticated_cert(
+                "012345678901234567890123456789".parse().expect("valid"))))
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output, &[ ]);
+
+        let mut output = Vec::new();
+        sq.cert_list(
+            Some(Query::userid("not present")))
+            .list(&mut output)
+            .expect("ok");
+        check(&sq, output, &[ ]);
     }
 }
