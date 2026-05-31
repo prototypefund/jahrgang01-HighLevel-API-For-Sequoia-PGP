@@ -303,13 +303,25 @@ impl<'sequoia> Builder<'sequoia> {
             = Some((proxy,
                     Cow::Borrowed(&self.params.vparams)));
 
-        let mut decryptor = DecryptorBuilder::from_reader(input)
+        DecryptorBuilder::from_reader(input)
             .map_err(op!())?
             .with_policy(sequoia.policy(), None, helper)
-            .map_err(op!())?;
-
-        io::copy(&mut decryptor, &mut output)
-            .map_err(op!())?;
+            .and_then(|mut decryptor| {
+                io::copy(&mut decryptor, &mut output)?;
+                Ok(())
+            })
+            .map_err(|err| {
+                match err.downcast::<Error>() {
+                    Ok(err) => {
+                        err
+                    }
+                    Err(err) => {
+                        Error::OperationalError(
+                            error::OperationalError::Other(
+                                Arc::new(err)))
+                    }
+                }
+            })?;
 
         Ok(())
     }
@@ -425,7 +437,18 @@ impl<'sequoia> Builder<'sequoia> {
                         };
                         helper.decrypt(&pkesks[..], &skesks[..], sym_algo_hint,
                                        &mut decrypt)
-                            .map_err(op!())?;
+                            .map_err(|err| {
+                                match err.downcast::<Error>() {
+                                    Ok(err) => {
+                                        err
+                                    }
+                                    Err(err) => {
+                                        Error::OperationalError(
+                                            error::OperationalError::Other(
+                                                Arc::new(err)))
+                                    }
+                                }
+                            })?;
                     }
                     if ! pp.processed() {
                         return Err(
