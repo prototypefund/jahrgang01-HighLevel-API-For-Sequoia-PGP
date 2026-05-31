@@ -1275,15 +1275,12 @@ impl<'c> DecryptionHelper for Helper<'c> {
         t!("Exhausted all decryption methods");
 
         if skesks.is_empty() {
-            self.output(
-                Output::OperationalError(
-                    error::OperationalError::MissingSecretKeyMaterial(
-                        error::MissingSecretKeyMaterial {
-                            pkesks: pkesks.to_vec(),
-                            skesks: skesks.to_vec(),
-                        })))?;
-
-            return Err(anyhow::anyhow!("No key to decrypt message"));
+            return Err(Error::OperationalError(
+                error::OperationalError::MissingSecretKeyMaterial(
+                    error::MissingSecretKeyMaterial {
+                        pkesks: pkesks.to_vec(),
+                        skesks: skesks.to_vec(),
+                    })).into());
         }
 
         // Finally, try to decrypt using the SKESKs.  Before
@@ -1329,22 +1326,16 @@ impl<'c> DecryptionHelper for Helper<'c> {
             Ok(prompt::Response::NoPassword)
                 | Err(prompt::Error::Cancelled(_)) =>
             {
-                Err(anyhow::anyhow!("Decryption failed."))
+                return Err(error::OperationalError::MissingSecretKeyMaterial(
+                    error::MissingSecretKeyMaterial {
+                        pkesks: pkesks.to_vec(),
+                        skesks: skesks.to_vec(),
+                    }).into());
             }
             Err(err) => {
                 Err(err).context("Password prompt")
             }
         };
-
-        if result.is_err() {
-            self.output(
-                Output::OperationalError(
-                    error::OperationalError::MissingSecretKeyMaterial(
-                        error::MissingSecretKeyMaterial {
-                            pkesks: pkesks.to_vec(),
-                            skesks: skesks.to_vec(),
-                        })))?;
-        }
 
         result
     }
