@@ -44,10 +44,10 @@ pub fn dispatch(sq: Sq, command: cli::decrypt::Command) -> Result<()> {
         &sq, DecryptContext::Decrypt, command.dump_session_key);
     let mut decryptor = sq.sequoia.decrypt()
         .signatures(signatures)
-        .secret_keys(secret_keys)
-        .session_keys(session_keys);
+        .add_secret_keys(secret_keys)
+        .add_session_keys(session_keys);
     if ! signers.is_empty() {
-        decryptor = decryptor.designated_signers(signers);
+        decryptor = decryptor.add_designated_signers(signers);
     }
 
     let result = decryptor.decrypt(&mut input, &mut output, prompt, stream);
@@ -66,5 +66,7 @@ pub fn dispatch(sq: Sq, command: cli::decrypt::Command) -> Result<()> {
         }
     }
 
-    result
+    result?;
+
+    Ok(())
 }

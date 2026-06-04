@@ -1,4 +1,164 @@
-//! Decryption.
+//! Message decryption.
+//!
+//! Decrypts a message and optionally checks that the message is
+//! signed.
+//!
+//! # Examples
+//!
+//! ```rust
+//! use sequoia::Sequoia;
+//! use sequoia::prompt::Cancel;
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! # let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+//! #
+//! # let alice = sq.key_generate()
+//! #     .email("alice@example.org")
+//! #     .without_password()
+//! #     .generate(Cancel::new(), None)
+//! #     .expect("can generate a key")
+//! #     .into_cert();
+//! #
+//! let message: &[u8] = b"hello, world!";
+//!
+//! # let mut ciphertext = Vec::new();
+//! #
+//! # sq.encrypt()
+//! #     .add_recipient(alice.clone())
+//! #     .add_signer(alice.clone())
+//! #     .encrypt(
+//! #         std::io::Cursor::new(message),
+//! #         &mut ciphertext,
+//! #         Cancel::new(),
+//! #         ())
+//! #     .expect("can encrypt");
+//! # let ciphertext = std::io::Cursor::new(&ciphertext);
+//!
+//! let ciphertext = // Some Reader containing an encrypted message.
+//! #   ciphertext;
+//! let mut plaintext = Vec::new();
+//!
+//! // Information about the decryption operation.  If you don't want
+//! // to examine the output, pass `()` below.
+//!
+//! let mut output = Vec::new();
+//!
+//! sq.decrypt()
+//!     .decrypt(
+//!         ciphertext,
+//!         &mut plaintext,
+//!         Cancel::new(),
+//!         &mut output)?;
+//! // Examine output for more information about the decryption process.
+//! assert_eq!(plaintext, message);
+//! # Ok(()) }
+//! ```
+//!
+//! To get additional information about the decryption process
+//! including detailed information about the message structure, and
+//! authentication status, you can either collect the [`Output`] and
+//! examine it after the call completes, or implement [`Stream`] for a
+//! data structure of your choice to examine the [`Output`]
+//! asynchronously.  The latter approach, demonstrated below, is
+//! better when the message is large.
+//!
+//! ```rust
+//! use sequoia::Sequoia;
+//! use sequoia::decrypt;
+//! use sequoia::prompt::Cancel;
+//!
+//! struct Stream {
+//! }
+//!
+//! impl decrypt::Stream for Stream {
+//!     fn output(&mut self, params: &decrypt::Params, output: decrypt::Output)
+//!         -> Result<(), anyhow::Error>
+//!     {
+//!         match output {
+//!             decrypt::Output::Decrypted(
+//!                 decrypt::output::Decrypted {
+//!                     decryptor,
+//!                     ..
+//!                 }) =>
+//!             {
+//!                 use decrypt::output::Decryptor::*;
+//!                 match decryptor {
+//!                     Cert(cert, _key) => {
+//!                         eprintln!("Decrypting using {}", cert.fingerprint());
+//!                     }
+//!                     Key(key) => {
+//!                         eprintln!("Decrypting using {}", key.fingerprint());
+//!                     }
+//!                     SKESK(_skesk) => {
+//!                         eprintln!("Decrypting using a password");
+//!                     }
+//!                     SessionKey(_session_key) => {
+//!                         eprintln!("Decrypting using a provided session key");
+//!                     }
+//!                     // For future compatibility this and other data \
+//!                     // structures are marked non-exhaustive.
+//!                     _ => {
+//!                         eprintln!("Decrypted some other way");
+//!                     }
+//!                 }
+//!             }
+//!             decrypt::Output::Report(
+//!                 decrypt::output::Report { verification, .. }) =>
+//!             {
+//!                 eprintln!("Authenticated {} signatures",
+//!                           verification.authenticated_signatures);
+//!             }
+//!             _ => {
+//!                 // Ignore.
+//!             }
+//!         }
+//!
+//!         // Return an error to abort processing early.
+//!         Ok(())
+//!     }
+//! }
+//! # fn main() -> anyhow::Result<()> {
+//! # let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+//! #
+//! # let alice = sq.key_generate()
+//! #     .email("alice@example.org")
+//! #     .without_password()
+//! #     .generate(Cancel::new(), None)
+//! #     .expect("can generate a key")
+//! #     .into_cert();
+//! #
+//! let message: &[u8] = b"hello, world!";
+//!
+//! # let mut ciphertext = Vec::new();
+//! #
+//! # sq.encrypt()
+//! #     .add_recipient(alice.clone())
+//! #     .add_signer(alice.clone())
+//! #     .encrypt(
+//! #         std::io::Cursor::new(message),
+//! #         &mut ciphertext,
+//! #         Cancel::new(),
+//! #         ())
+//! #     .expect("can encrypt");
+//! # let ciphertext = std::io::Cursor::new(&ciphertext);
+//!
+//! let ciphertext = // Some Reader containing an encrypted message.
+//! #   ciphertext;
+//! let mut plaintext = Vec::new();
+//!
+//! let mut output = Vec::new();
+//!
+//! sq.decrypt()
+//!     .decrypt(
+//!         ciphertext,
+//!         &mut plaintext,
+//!         Cancel::new(),
+//!         // If you wantx to examine the output, pass `()`.
+//!         &mut output)?;
+//! // Examine output for more information about the decryption process.
+//! assert_eq!(plaintext, message);
+//! # Ok(()) }
+//! ```
 
 use anyhow::Context as _;
 
@@ -13,7 +173,7 @@ use sequoia_openpgp as openpgp;
 use openpgp::types::SymmetricAlgorithm;
 use openpgp::KeyHandle;
 use openpgp::crypto;
-use openpgp::{Fingerprint, Cert, KeyID, Result};
+use openpgp::{Fingerprint, Cert, KeyID};
 use openpgp::packet;
 use openpgp::packet::prelude::*;
 use openpgp::parse::Parse;
@@ -27,7 +187,9 @@ use openpgp::types::KeyFlags;
 
 use sequoia_keystore as keystore;
 
+use crate::Result;
 use crate::Sequoia;
+use crate::SystemError;
 use crate::prompt::Prompt as _;
 use crate::prompt::check::CheckRemoteKey;
 use crate::prompt::check::CheckSkesks;
@@ -106,7 +268,7 @@ impl<'sequoia> Params<'sequoia> {
 
     /// Returns the set of designated signers.
     ///
-    /// See [`Builder::designated_signers`].
+    /// See [`Builder::add_designated_signer`].
     pub fn designated_signers(&self) -> Option<&[Cert]> {
         self.vparams.designated_signers()
     }
@@ -118,7 +280,7 @@ impl<'sequoia> Params<'sequoia> {
 
     /// Returns the pre-loaded secret keys.
     ///
-    /// See [`Builder::secret_keys`].
+    /// See [`Builder::add_secret_key`].
     pub fn secret_keys(&self) -> &[Cert] {
         &self.secret_keys[..]
     }
@@ -126,6 +288,16 @@ impl<'sequoia> Params<'sequoia> {
     /// Returns the pre-loaded session keys.
     pub fn session_keys(&self) -> &[SessionKey] {
         &self.session_keys[..]
+    }
+}
+
+macro_rules! op {
+    () => {
+        |err| {
+            Error::OperationalError(
+                error::OperationalError::Other(
+                    Arc::new(anyhow::Error::from(err))))
+        }
     }
 }
 
@@ -146,10 +318,7 @@ impl<'sequoia> Builder<'sequoia> {
 
     /// Sets the number of required authenticated signatures.
     ///
-    /// The default depends on the designated signers setting (see
-    /// [`Builder::designated_signers`]).  If set, one authenticated
-    /// signature is required.  Otherwise, no authenticated signatures
-    /// are required.
+    /// By default, one authenticated signature is required.
     ///
     /// Note: [`decrypt_unwrap`](Builder::decrypt_unwrap) does not
     /// apply a signing policy and silently ignores this parameter.
@@ -159,10 +328,10 @@ impl<'sequoia> Builder<'sequoia> {
         self
     }
 
-    /// Sets the designated signers.
+    /// Adds a certificate to the list of designated signers.
     ///
-    /// The specified certificates (and no other certificates) are
-    /// considered authenticated.
+    /// The specified designated signers (and no other certificates)
+    /// are considered authenticated.
     ///
     /// By default, signer certificates are authenticated using the
     /// web of trust using certificates from the certificate store
@@ -176,48 +345,84 @@ impl<'sequoia> Builder<'sequoia> {
     ///
     ///   [`SequoiaBuilder::stateless`]: crate::SequoiaBuilder::stateless
     ///   [`SequoiaBuiler::add_keyring`]: crate::SequoiaBuilder::add_keyring
-    pub fn designated_signers(mut self, certs: Vec<Cert>) -> Self {
-        self.params.vparams.designated_signers = Some(certs);
+    pub fn add_designated_signer(self, cert: Cert) -> Self
+    {
+        self.add_designated_signers(std::iter::once(cert))
+    }
+
+    /// Adds certificates to the list of designated signers.
+    ///
+    /// See [`Builder::add_designated_signer`] for details.
+    ///
+    /// If you specify an empty set of designated signers, then the
+    /// web of trust will be disabled, and no signatures will be
+    /// authenticated.
+    pub fn add_designated_signers(mut self, certs: impl IntoIterator<Item=Cert>)
+        -> Self
+    {
+        if let Some(s) = self.params.vparams.designated_signers.as_mut() {
+            s.extend(certs);
+        } else {
+            self.params.vparams.designated_signers
+                = Some(certs.into_iter().collect())
+        }
 
         self
     }
 
-    /// Sets the secret keys to try.
+    /// Adds the certificate to the list of secret keys to try.
     ///
     /// The secret keys are tried in addition to the key store, if it
     /// hasn't been disabled.
-    pub fn secret_keys(mut self, secret_keys: Vec<Cert>) -> Self {
-        self.params.secret_keys = secret_keys;
+    pub fn add_secret_key(self, secret_key: Cert) -> Self {
+        self.add_secret_keys(std::iter::once(secret_key))
+    }
+
+    /// Adds the certificates to the list of secret keys to try.
+    ///
+    /// The secret keys are tried in addition to the key store, if it
+    /// hasn't been disabled.
+    pub fn add_secret_keys(mut self, secret_keys: impl IntoIterator<Item=Cert>)
+        -> Self
+    {
+        self.params.secret_keys.extend(secret_keys.into_iter());
 
         self
     }
 
-    /// Sets session keys to try.
+    /// Adds a session keys to try.
     ///
     /// The session keys are tried in addition to the key store, if
     /// it hasn't been disabled.
-    pub fn session_keys(mut self, session_keys: Vec<SessionKey>) -> Self {
-        self.params.session_keys = session_keys;
+    pub fn add_session_key(self, session_key: SessionKey) -> Self {
+        self.add_session_keys(std::iter::once(session_key))
+    }
+
+    /// Adds session keys to try.
+    ///
+    /// The session keys are tried in addition to the key store, if
+    /// it hasn't been disabled.
+    pub fn add_session_keys(mut self,
+                            session_keys: impl IntoIterator<Item=SessionKey>)
+        -> Self
+    {
+        self.params.session_keys.extend(session_keys.into_iter());
 
         self
     }
 
     /// Decrypts the specified message with the configured parameters.
     ///
-    /// Returns `Ok` if the message could be verified.  See
-    /// [`verify::Builder`] for details.  Note: as documented in
-    /// [`Builder::designated_signers`], the signing policy is
-    /// slightly different when decrypting a message vs. verifying a
-    /// signed message: when decrypting a message, if no designated
-    /// signers have been set, no authenticated signatures are
-    /// required by default.
+    /// Returns `Ok` if the message could be decrypted and verified.
+    /// See [`verify::Builder`] for details.  By default, at least one
+    /// signature needs to be authenticated.
     ///
     /// If you don't want to implement [`Stream`], you can pass `&mut
     /// Vec<Output>` to collect the status messages, or `()` to ignore
     /// them.
     pub fn decrypt<'a, I, O, S, P>(&self, input: I, output: O,
                                    prompt: P, mut stream: S)
-        -> Result<()>
+        -> Result<(), Error>
     where
         I: std::io::Read + Send + Sync,
         O: std::io::Write + Send + Sync,
@@ -226,29 +431,34 @@ impl<'sequoia> Builder<'sequoia> {
     {
         let result = self.decrypt_(input, output, prompt, &mut stream);
 
-        if let Err(error) = result {
-            // Create a shallow copy of error, because we can't clone
-            // it.
-            let e = anyhow::anyhow!(error.to_string())
-                .context("Decryption failed");
-
-            stream.output(
-                self.params(),
-                Output::DecryptionFailed(
-                    output::DecryptionFailed::MalformedMessage(
-                        output::MalformedMessage {
-                            error,
-                        })))?;
-
-            Err(e)
-        } else {
-            Ok(())
+        match result {
+            Ok(()) => {
+                Ok(())
+            }
+            Err(Error::ArgumentError(err)) => {
+                stream.output(&self.params, Output::ArgumentError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::ArgumentError(err))
+            }
+            Err(Error::SystemError(err)) => {
+                stream.output(&self.params, Output::SystemError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::SystemError(err))
+            }
+            Err(Error::OperationalError(err)) => {
+                stream.output(&self.params, Output::OperationalError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::OperationalError(err))
+            }
+            Err(err @ Error::StreamOutputError(_)) => {
+                Err(err)
+            }
         }
     }
 
     fn decrypt_<'a, I, O, S, P>(&self, input: I, mut output: O,
                                 prompt: P, mut stream: S)
-        -> Result<()>
+        -> Result<(), Error>
     where
         I: std::io::Read + Send + Sync,
         O: std::io::Write + Send + Sync,
@@ -286,10 +496,25 @@ impl<'sequoia> Builder<'sequoia> {
             = Some((proxy,
                     Cow::Borrowed(&self.params.vparams)));
 
-        let mut decryptor = DecryptorBuilder::from_reader(input)?
-            .with_policy(sequoia.policy(), None, helper)?;
-
-        io::copy(&mut decryptor, &mut output)?;
+        DecryptorBuilder::from_reader(input)
+            .map_err(op!())?
+            .with_policy(sequoia.policy(), None, helper)
+            .and_then(|mut decryptor| {
+                io::copy(&mut decryptor, &mut output)?;
+                Ok(())
+            })
+            .map_err(|err| {
+                match err.downcast::<Error>() {
+                    Ok(err) => {
+                        err
+                    }
+                    Err(err) => {
+                        Error::OperationalError(
+                            error::OperationalError::Other(
+                                Arc::new(err)))
+                    }
+                }
+            })?;
 
         Ok(())
     }
@@ -304,7 +529,7 @@ impl<'sequoia> Builder<'sequoia> {
     /// Since this function does not process the content of the
     /// encryption container, it also does not verify the signatures.
     /// Thus, the signing policy parameters ([`Builder::signatures`]
-    /// and [`Builder::designated_signers`]) are ignored.
+    /// and [`Builder::add_designated_signer`]) are ignored.
     ///
     /// If you don't want to implement [`Stream`], you can pass `&mut
     /// Vec<Output>` to collect the status messages, or `()` to ignore
@@ -312,7 +537,7 @@ impl<'sequoia> Builder<'sequoia> {
     pub fn decrypt_unwrap<I, O, S, P>(&self,
                                       input: I, output: O,
                                       prompt: P, mut stream: S)
-        -> Result<()>
+        -> Result<(), Error>
     where
         I: std::io::Read + Send + Sync,
         O: std::io::Write + Send + Sync,
@@ -321,30 +546,35 @@ impl<'sequoia> Builder<'sequoia> {
     {
         let result = self.decrypt_unwrap_(input, output, prompt, &mut stream);
 
-        if let Err(error) = result {
-            // Create a shallow copy of error, because we can't clone
-            // it.
-            let e = anyhow::anyhow!(error.to_string())
-                .context("Decryption failed");
-
-            stream.output(
-                self.params(),
-                Output::DecryptionFailed(
-                    output::DecryptionFailed::MalformedMessage(
-                        output::MalformedMessage {
-                            error,
-                        })))?;
-
-            Err(e)
-        } else {
-            Ok(())
+        match result {
+            Ok(()) => {
+                Ok(())
+            }
+            Err(Error::ArgumentError(err)) => {
+                stream.output(&self.params, Output::ArgumentError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::ArgumentError(err))
+            }
+            Err(Error::SystemError(err)) => {
+                stream.output(&self.params, Output::SystemError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::SystemError(err))
+            }
+            Err(Error::OperationalError(err)) => {
+                stream.output(&self.params, Output::OperationalError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::OperationalError(err))
+            }
+            Err(err @ Error::StreamOutputError(_)) => {
+                Err(err)
+            }
         }
     }
 
     fn decrypt_unwrap_<I, O, S, P>(&self,
                                    input: I, mut output: O,
                                    prompt: P, mut stream: S)
-        -> Result<()>
+        -> Result<(), Error>
     where
         I: std::io::Read + Send + Sync,
         O: std::io::Write + Send + Sync,
@@ -382,7 +612,7 @@ impl<'sequoia> Builder<'sequoia> {
             = Some((proxy,
                     Cow::Borrowed(&self.params.vparams)));
 
-        let mut ppr = PacketParser::from_reader(input)?;
+        let mut ppr = PacketParser::from_reader(input).map_err(op!())?;
 
         let mut pkesks: Vec<packet::PKESK> = Vec::new();
         let mut skesks: Vec<packet::SKESK> = Vec::new();
@@ -399,25 +629,43 @@ impl<'sequoia> Builder<'sequoia> {
                             pp.decrypt(algo, secret).is_ok()
                         };
                         helper.decrypt(&pkesks[..], &skesks[..], sym_algo_hint,
-                                       &mut decrypt)?;
+                                       &mut decrypt)
+                            .map_err(|err| {
+                                match err.downcast::<Error>() {
+                                    Ok(err) => {
+                                        err
+                                    }
+                                    Err(err) => {
+                                        Error::OperationalError(
+                                            error::OperationalError::Other(
+                                                Arc::new(err)))
+                                    }
+                                }
+                            })?;
                     }
                     if ! pp.processed() {
                         return Err(
-                            openpgp::Error::MissingSessionKey(
-                                "No session key".into()).into());
+                            Error::OperationalError(
+                                error::OperationalError::InvalidSessionKey(
+                                    error::InvalidSessionKey {
+                                    })));
                     }
 
-                    io::copy(&mut pp, &mut output)?;
+                    io::copy(&mut pp, &mut output).map_err(op!())?;
                     return Ok(());
                 },
                 #[allow(deprecated)]
                 Packet::MDC(ref mdc) => if ! mdc.valid() {
-                    return Err(openpgp::Error::ManipulatedMessage.into());
+                    return Err(
+                        Error::OperationalError(
+                            error::OperationalError::ManipulatedMessage(
+                                error::ManipulatedMessage {
+                                })));
                 },
                 _ => (),
             }
 
-            let (p, ppr_tmp) = pp.recurse()?;
+            let (p, ppr_tmp) = pp.recurse().map_err(op!())?;
             match p {
                 Packet::PKESK(pkesk) => pkesks.push(pkesk),
                 Packet::SKESK(skesk) => skesks.push(skesk),
@@ -493,10 +741,10 @@ pub mod output {
 
         /// The key was used to decrypt the SEIPD packet.
         ///
-        /// If the certificate is available, [`Decryptor::Cert`] will be
-        /// returned.  However, it may happen that a key on the key store,
-        /// but the certificate is not in the certificate store.  In cases
-        /// like this, this variant is returned.
+        /// If the certificate is available, [`Decryptor::Cert`] will
+        /// be returned.  However, it may happen that a key is on the
+        /// key store, but the certificate is not in the certificate
+        /// store.  In cases like this, this variant is returned.
         Key(Key<key::PublicParts, key::UnspecifiedRole>),
 
         /// The SKESK was used to decrypt the SEIPD packet.
@@ -515,32 +763,6 @@ pub mod output {
         pub session_key: crypto::SessionKey,
     }
 
-    /// The message is not an OpenPGP message, or does not contain an
-    /// encrypted part.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub struct MalformedMessage {
-        pub error: anyhow::Error,
-    }
-
-    /// The session key could not be decrypted, because we aren't able
-    /// to decrypt one of the PKESKs or SKESKs.
-    #[non_exhaustive]
-    #[derive(Debug, Clone)]
-    pub struct MissingSecretKeyMaterial {
-        pub pkesks: Vec<PKESK>,
-        pub skesks: Vec<SKESK>,
-    }
-
-    /// The message could not be decrypted, because the session key
-    /// could not be decrypted.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub enum DecryptionFailed {
-        MalformedMessage(MalformedMessage),
-        MissingSecretKeyMaterial(MissingSecretKeyMaterial),
-    }
-
     /// Information about the operation.
     ///
     /// This includes summary statistics.
@@ -557,11 +779,201 @@ pub mod output {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Output {
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    ArgumentError(error::ArgumentError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    SystemError(SystemError),
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    OperationalError(error::OperationalError),
+
+    /// Information emitted along the way.
+    ///
+    /// It may be possible to decrypt and authenticate a message, but
+    /// there may still be diagnostics
     Info(output::Info),
+
+    /// Emitted after the start of the message has been decrypted.
+    ///
+    /// This is emitted after the session key has been decrypted, and
+    /// appears reasonable.  This is emitted before the content of the
+    /// message is streamed.
+    ///
+    /// That this is emitted is not a guarantee that the operation
+    /// will succeed.  In particular, if the message is truncated, the
+    /// ciphertext is corrupted, or the authentication policy (as
+    /// controlled by [`Builder::signatures`] and
+    /// [`Builder::add_designated_signer`] isn't satisfied, this will be
+    /// emitted and the operation will then fail.
+    ///
+    /// This will be emitted at most once.
     Decrypted(output::Decrypted),
-    DecryptionFailed(output::DecryptionFailed),
+
+    /// Information about an OpenPGP message's structure.
+    ///
+    /// This data structure contains information about an OpenPGP
+    /// message's structure; it does not include the message's
+    /// content.
+    ///
+    /// This will be emitted after the message has been decrypt, and
+    /// if it contains a valid message.
     MessageStructure(verify::output::MessageStructure),
+
+    /// Information about the decryption and verification.
+    ///
+    /// This data structure contains authentication information.
+    ///
+    /// This is emitted at the end, immediately before the
+    /// authentication check.
     Report(output::Report),
+}
+
+/// Data structures related to [`Error`].
+///
+/// The errors are divided into categories, and the categories contain
+/// more precise errors.  In this way, if you match on a category, and
+/// a new error is added you can still react.
+pub mod error {
+    use super::*;
+
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    pub enum ArgumentError {
+        #[error(transparent)]
+        Other(Arc<anyhow::Error>),
+    }
+
+    /// The session key could not be decrypted, because we aren't able
+    /// to decrypt one of the PKESKs or SKESKs.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error(
+        "Missing secret key material: {}",
+        match (! .pkesks.is_empty(), ! .skesks.is_empty()) {
+            (false, false) => {
+                Cow::Borrowed(
+                    "message does not contain any PKESKs or SKESKs")
+            }
+            (false, true) => {
+                Cow::Borrowed("couldn't decrypt any of the SKESKs")
+            },
+            (true, skesks) => {
+                Cow::Owned(format!(
+                    "couldn't decrypt any of the PKESKs (recipients: {}){}",
+                    .pkesks.iter()
+                        .map(|pkesk| {
+                            pkesk.recipient()
+                                .map(|fpr| Cow::Owned(fpr.to_string()))
+                                .unwrap_or_else(|| {
+                                    Cow::Borrowed("anonymous recipient")
+                                })
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if skesks {
+                        ",  or the SKESKs"
+                    } else {
+                        ""
+                    }))
+            },
+        }
+    )]
+    pub struct MissingSecretKeyMaterial {
+        pub pkesks: Vec<PKESK>,
+        pub skesks: Vec<SKESK>,
+    }
+
+    /// Invalid session key.
+    ///
+    /// We got a session key by decrypting a PKESK or SKESK, but it
+    /// failed to decrypt the encrypted packet.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Invalid session key")]
+    pub struct InvalidSessionKey {
+    }
+
+    /// The message has been manipulated.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Message has been manipulated")]
+    pub struct ManipulatedMessage {
+    }
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    pub enum OperationalError {
+        #[error(transparent)]
+        MissingSecretKeyMaterial(MissingSecretKeyMaterial),
+        #[error(transparent)]
+        InvalidSessionKey(InvalidSessionKey),
+        #[error(transparent)]
+        ManipulatedMessage(ManipulatedMessage),
+        #[error(transparent)]
+        Other(Arc<anyhow::Error>),
+    }
+}
+
+/// Errors related to generating a certificate.
+///
+/// Errors are divided into categories and each category contains more
+/// precise errors.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub enum Error {
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    ArgumentError(#[from] error::ArgumentError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    #[error(transparent)]
+    SystemError(#[from] SystemError),
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[error(transparent)]
+    OperationalError(#[from] error::OperationalError),
+
+    /// If [`Stream::output`] returns an error, it is propagated here.
+    StreamOutputError(anyhow::Error),
 }
 
 impl Sequoia {
@@ -575,7 +987,7 @@ impl Sequoia {
                     sequoia: self,
                     detached_sig_arg: None,
                     detached_sig_value: None,
-                    signatures: 10,
+                    signatures: 1,
                     designated_signers: None,
                 },
                 secret_keys: Vec::new(),
@@ -1114,15 +1526,12 @@ impl<'c> DecryptionHelper for Helper<'c> {
         t!("Exhausted all decryption methods");
 
         if skesks.is_empty() {
-            self.output(
-                Output::DecryptionFailed(
-                    output::DecryptionFailed::MissingSecretKeyMaterial(
-                        output::MissingSecretKeyMaterial {
-                            pkesks: pkesks.to_vec(),
-                            skesks: skesks.to_vec(),
-                        })))?;
-
-            return Err(anyhow::anyhow!("No key to decrypt message"));
+            return Err(Error::OperationalError(
+                error::OperationalError::MissingSecretKeyMaterial(
+                    error::MissingSecretKeyMaterial {
+                        pkesks: pkesks.to_vec(),
+                        skesks: skesks.to_vec(),
+                    })).into());
         }
 
         // Finally, try to decrypt using the SKESKs.  Before
@@ -1168,23 +1577,471 @@ impl<'c> DecryptionHelper for Helper<'c> {
             Ok(prompt::Response::NoPassword)
                 | Err(prompt::Error::Cancelled(_)) =>
             {
-                Err(anyhow::anyhow!("Decryption failed."))
+                return Err(error::OperationalError::MissingSecretKeyMaterial(
+                    error::MissingSecretKeyMaterial {
+                        pkesks: pkesks.to_vec(),
+                        skesks: skesks.to_vec(),
+                    }).into());
             }
             Err(err) => {
                 Err(err).context("Password prompt")
             }
         };
 
-        if result.is_err() {
-            self.output(
-                Output::DecryptionFailed(
-                    output::DecryptionFailed::MissingSecretKeyMaterial(
-                        output::MissingSecretKeyMaterial {
-                            pkesks: pkesks.to_vec(),
-                            skesks: skesks.to_vec(),
-                        })))?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::str::FromStr;
+
+    use crate::prompt::Cancel;
+
+    // It's possible to decrypt, but then fail, if there are no valid
+    // signatures.
+    fn check(_sequoia: &Sequoia,
+             output: &[Output],
+             expect_decrypted: bool,
+             expect_error: bool)
+    {
+        let mut saw_decrypted = false;
+        let mut saw_message_structure = false;
+        let mut saw_error = false;
+        let mut saw_report = false;
+
+        use Output::*;
+        for output in output.into_iter() {
+            match output {
+                ArgumentError(err) => {
+                    // No argument errors.
+                    eprintln!("  - argument error: {}", err);
+                    panic!("Argument error");
+                }
+                SystemError(err) => {
+                    eprintln!("  - system error: {}", err);
+                    // Currently system errors only happen at the
+                    // beginning (although this is not part of the API
+                    // contract).
+                    assert!(! saw_error);
+                    assert!(! saw_decrypted);
+                    assert!(! saw_report);
+                    saw_error = true;
+                }
+                OperationalError(err) => {
+                    eprintln!("  - operational error: {}", err);
+                    // An operational error can happen at any time.
+                    assert!(! saw_error);
+                    saw_error = true;
+                }
+                Info(info) => {
+                    eprintln!("  - info: {:?}", info);
+                    assert!(! saw_error);
+                    assert!(! saw_report);
+                }
+                Decrypted(decrypted) => {
+                    eprintln!("  - decrypted: {:?}", decrypted);
+                    assert!(! saw_error);
+                    assert!(! saw_decrypted);
+                    assert!(! saw_message_structure);
+                    assert!(! saw_report);
+                    assert!(expect_decrypted);
+                    saw_decrypted = true;
+                }
+                MessageStructure(structure) => {
+                    eprintln!("  - message structure: {:?}", structure);
+                    assert!(! saw_error);
+                    assert!(saw_decrypted);
+                    assert!(! saw_message_structure);
+                    assert!(! saw_report);
+                    assert!(saw_decrypted);
+
+                    saw_message_structure = true;
+                }
+                Report(report) => {
+                    eprintln!("  - report: {:?}", report);
+                    assert!(! saw_error);
+                    assert!(saw_decrypted);
+                    assert!(saw_message_structure);
+                    assert!(! saw_report);
+                    assert!(saw_decrypted);
+                    saw_report = true;
+                }
+            }
         }
 
-        result
+        assert!((saw_decrypted && saw_message_structure && saw_report)
+                || saw_error);
+
+        assert_eq!(saw_decrypted, expect_decrypted);
+        assert_eq!(saw_error, expect_error);
+    }
+
+    #[test]
+    fn decrypt_no_signature() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let cert = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        const MESSAGE: &[u8] = b"message";
+
+        let mut ciphertext = Vec::new();
+
+        sq.encrypt()
+            .add_recipient(cert.clone())
+            .encrypt(
+                std::io::Cursor::new(MESSAGE),
+                &mut ciphertext,
+                Cancel::new(),
+                ())
+            .expect("can encrypt");
+
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+
+        // Fail to decrypt, because, by default, we expect a valid
+        // signature and the message is not signed.
+        sq.decrypt()
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+        check(&sq, &output, true, true);
+
+        // Successfully decrypt by not requiring a signature.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .signatures(0)
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect("can decrypt");
+
+        check(&sq, &output, true, false);
+        assert_eq!(&plaintext, MESSAGE);
+    }
+
+    #[test]
+    fn decrypt_unauthenticated_signer() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        // Bob will sign the message, but his certificate is not
+        // authenticated.
+        let bob = sq.key_generate()
+            .email("bob@example.org")
+            .without_password()
+            .generate(Cancel::new(),
+                      // Don't mark it as trusted by not importing it.
+                      Some((&mut std::io::sink(),
+                            &mut std::io::sink())))
+            .expect("can generate a key")
+            .into_cert();
+
+        let mut stats = Default::default();
+        sq.key_import()
+            .import_key(bob.clone(), &mut stats)
+            .expect("can import key");
+
+        const MESSAGE: &[u8] = b"message";
+
+        let mut ciphertext = Vec::new();
+
+        sq.encrypt()
+            .add_recipient(alice.clone())
+            .add_signer(bob.clone())
+            .encrypt(
+                std::io::Cursor::new(MESSAGE),
+                &mut ciphertext,
+                Cancel::new(),
+                ())
+            .expect("can encrypt");
+
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+
+        // Fail to decrypt, because we expect a valid signature, but
+        // the signer is not authenticated.
+        sq.decrypt()
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+        check(&sq, &output, true, true);
+
+        // Successfully decrypt by designating the signer.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .add_designated_signer(bob.clone())
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect("can decrypt");
+
+        check(&sq, &output, true, false);
+        assert_eq!(&plaintext, MESSAGE);
+    }
+
+    #[test]
+    fn decrypt_authenticated_signer() {
+        // This is the reverse the previous test: there, the signer is
+        // not authenticated on the key store.  Here they are.
+
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        let bob = sq.key_generate()
+            .email("bob@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        const MESSAGE: &[u8] = b"message";
+
+        let mut ciphertext = Vec::new();
+
+        sq.encrypt()
+            .add_recipient(alice.clone())
+            .add_signer(bob.clone())
+            .encrypt(
+                std::io::Cursor::new(MESSAGE),
+                &mut ciphertext,
+                Cancel::new(),
+                ())
+            .expect("can encrypt");
+
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+
+        // Decrypt, because we expect a valid signature, and we can
+        // authenticate it with an authenticated certificate in the
+        // cert store.
+        sq.decrypt()
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect("can decrypt");
+        check(&sq, &output, true, false);
+        assert_eq!(&plaintext, MESSAGE);
+
+        // Fail to decrypt by designating the wrong signer.  If we
+        // designate a signer then we don't use the certificate store.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .add_designated_signer(alice.clone())
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+
+        // Fail to decrypt by designating the empty set of signers.
+        // If we designate a signer then we don't use the certificate
+        // store.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .add_designated_signers(std::iter::empty())
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+
+        check(&sq, &output, true, true);
+    }
+
+    #[test]
+    fn decrypt_no_cert() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        const MESSAGE: &str = "message";
+
+        let mut ciphertext = Vec::new();
+
+        sq.encrypt()
+            .add_recipient(alice.clone())
+            .encrypt(
+                std::io::Cursor::new(MESSAGE),
+                &mut ciphertext,
+                Cancel::new(),
+                ())
+            .expect("can encrypt");
+
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+
+        // Fail to decrypt, because we expect a valid signature, but
+        // there is none.
+        sq.decrypt()
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+        check(&sq, &output, true, true);
+
+        // Extract the session key.
+        let session_key = output.into_iter()
+            .find_map(|o| {
+                if let Output::Decrypted(output::Decrypted { session_key, .. }) = o {
+                    Some(session_key)
+                } else {
+                    None
+                }
+            })
+            .expect("have session key");
+
+        eprintln!("orig home: {:?}",
+                  sq.home);
+
+        // Create a new context so that we don't have the key.
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+        eprintln!("home: {:?}",
+                  sq.home);
+
+        // Without the key, we can't decrypt the message.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+        check(&sq, &output, false, true);
+
+        // Unless we have the session key.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .add_session_key(session_key.into())
+            .signatures(0)
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect("can decrypt");
+        check(&sq, &output, true, false);
+
+        // But not if we have the WRONG session key.
+        let session_key = SessionKey::from_str("001122334455667788001122334455667788")
+            .expect("valid session key");
+
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .add_session_key(session_key.into())
+            .signatures(0)
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+        check(&sq, &output, false, true);
+    }
+
+    #[test]
+    fn decrypt_manipulated_message() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        // A big message.
+        let message: Vec<u8> = vec![0x42; 10 * 1024 * 1024];
+
+        let mut ciphertext = Vec::new();
+
+        sq.encrypt()
+            .add_recipient(alice.clone())
+            .encrypt(
+                std::io::Cursor::new(&message),
+                &mut ciphertext,
+                Cancel::new(),
+                ())
+            .expect("can encrypt");
+
+        // Make sure we can decrypt the message.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .signatures(0)
+            .decrypt(
+                std::io::Cursor::new(&ciphertext),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect("can decrypt");
+        check(&sq, &output, true, false);
+        assert_eq!(&message, &plaintext);
+
+        // Corrupt the message towards the end so that Decrypted will
+        // still be omitted.
+        let mut corrupted = ciphertext.clone();
+        let i = corrupted.len() * 95 / 100;
+        corrupted[i] = corrupted[i].wrapping_add(1);
+
+        // Decryption should now fail.
+        let mut plaintext = Vec::new();
+        let mut output = Vec::new();
+        sq.decrypt()
+            .decrypt(
+                std::io::Cursor::new(&corrupted),
+                &mut plaintext,
+                Cancel::new(),
+                &mut output)
+            .expect_err("fail to decrypt");
+        check(&sq, &output, true, true);
     }
 }
