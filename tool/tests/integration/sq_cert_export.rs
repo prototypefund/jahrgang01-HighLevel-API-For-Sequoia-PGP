@@ -215,6 +215,14 @@ fn sq_cert_export() -> Result<()>
            "--cert-email", "carol@sub.example.org",
     ], true, &[alice, bob, carol]);
 
+    // Match multiple certs in different ways. Include a pattern which
+    // doesn't match.
+    call(&["--cert", &alice.cert().fingerprint().to_string(),
+           "--cert", &bob.cert().fingerprint().to_string(),
+           "--cert-email", "carol@sub.example.org",
+           "--cert-email", "doesnt@match.org",
+    ], true, &[alice, bob, carol]);
+
     Ok(())
 }
 
