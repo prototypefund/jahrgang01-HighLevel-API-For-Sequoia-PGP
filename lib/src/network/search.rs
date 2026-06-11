@@ -323,10 +323,10 @@ impl Query {
     }
 }
 
-/// The backend.
+/// The source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
-pub enum Method {
+pub enum Source {
     KeyServer(String),
     WKD,
     DANE,
@@ -334,22 +334,22 @@ pub enum Method {
     CertStore,
 }
 
-impl fmt::Display for Method {
+impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Method::KeyServer(url) => write!(f, "{}", url),
-            Method::WKD => write!(f, "WKD"),
-            Method::DANE => write!(f, "DANE"),
-            Method::Http(_) => write!(f, "http"),
-            Method::CertStore => write!(f, "cert-store"),
+            Source::KeyServer(url) => write!(f, "{}", url),
+            Source::WKD => write!(f, "WKD"),
+            Source::DANE => write!(f, "DANE"),
+            Source::Http(_) => write!(f, "http"),
+            Source::CertStore => write!(f, "cert-store"),
         }
     }
 }
 
-impl Method {
+impl Source {
     // Returns the CA's certificate.
     //
-    // This doesn't return an error, because not all methods have
+    // This doesn't return an error, because not all sources have
     // shadow CAs, and a missing CA is not a hard error.
     fn ca(&self, sequoia: &Sequoia)
         -> Option<Arc<LazyCert<'static>>>
@@ -364,7 +364,7 @@ impl Method {
                      only available when using an OpenPGP certificate \
                      directory"))?;
             let (cert, created) = match self {
-                Method::KeyServer(url) => {
+                Source::KeyServer(url) => {
                     let result = certd.shadow_ca_keyserver(url)?;
 
                     match result {
@@ -381,15 +381,15 @@ impl Method {
                         }
                     }
                 }
-                Method::WKD => certd.shadow_ca_wkd()?,
-                Method::DANE => certd.shadow_ca_dane()?,
-                Method::Http(url) =>
+                Source::WKD => certd.shadow_ca_wkd()?,
+                Source::DANE => certd.shadow_ca_dane()?,
+                Source::Http(url) =>
                     if let Some(r) = certd.shadow_ca_for_url(url.as_ref())? {
                         r
                     } else {
                         return Ok(None);
                     },
-                Method::CertStore => return Ok(None),
+                Source::CertStore => return Ok(None),
             };
 
             // Check that the data is a valid certificate.  If not,
@@ -462,7 +462,7 @@ impl Method {
 
 struct Response {
     query: Query,
-    method: Method,
+    source: Source,
     results: Result<Vec<Result<Cert, Error>>, Error>,
 }
 
@@ -487,7 +487,7 @@ impl Response {
     async fn collect<P>(
         sequoia: &Sequoia,
         mut responses: JoinSet<Response>,
-        certs: &mut BTreeMap<Fingerprint, (Cert, BTreeSet<Method>)>,
+        certs: &mut BTreeMap<Fingerprint, (Cert, BTreeSet<Source>)>,
         certify: bool,
         silent_errors: bool,
         pb: &mut ProgressBar,
@@ -501,9 +501,9 @@ impl Response {
 
         /// Merges `cert` into `acc`, adding its fingerprint to `new`
         /// if the cert is new, or there are new user IDs.
-        fn merge(acc: &mut BTreeMap<Fingerprint, (Cert, BTreeSet<Method>)>,
+        fn merge(acc: &mut BTreeMap<Fingerprint, (Cert, BTreeSet<Source>)>,
                  new: &mut Vec<Fingerprint>,
-                 method: Method,
+                 source: Source,
                  cert: Cert)
                  -> Result<(), Error>
         {
@@ -516,11 +516,11 @@ impl Response {
                     if e.userids().count() > n_uids {
                         new.push(e.fingerprint());
                     }
-                    m.insert(method);
+                    m.insert(source);
                 },
                 Entry::Vacant(e) => {
                     new.push(cert.fingerprint());
-                    e.insert((cert, std::iter::once(method).collect()));
+                    e.insert((cert, std::iter::once(source).collect()));
                 },
             }
             Ok(())
@@ -535,36 +535,36 @@ impl Response {
                     match cert {
                         Ok(cert) => if ! certify {
                             merge(certs, &mut new,
-                                  response.method.clone(), cert)?;
+                                  response.source.clone(), cert)?;
                         } else { pb.suspend(|| -> Result<(), Error> {
-                            if let Some(ca) = response.method.ca(sequoia)
+                            if let Some(ca) = response.source.ca(sequoia)
                             {
                                 for cert in certify_downloads(
                                     &sequoia, true, ca, vec![cert], None,
                                     &prompt)
                                 {
                                     merge(certs, &mut new,
-                                          response.method.clone(), cert)?;
+                                          response.source.clone(), cert)?;
                                 }
                             } else {
                                 merge(certs, &mut new,
-                                      response.method.clone(), cert)?;
+                                      response.source.clone(), cert)?;
                             }
                             Ok(())
                         })?},
                         Err(e) =>
-                            errors.push((response.method.clone(),
+                            errors.push((response.source.clone(),
                                          response.query.clone(), e)),
                     }
                 },
                 Err(e) =>
-                    errors.push((response.method, response.query, e)),
+                    errors.push((response.source, response.query, e)),
             }
         }
 
         if ! silent_errors || sequoia.config.verbose() || certs.is_empty() {
-            for (method, query, e) in errors {
-                pb.suspend(|| weprintln!("{}: {}: {}", method, query, e));
+            for (source, query, e) in errors {
+                pb.suspend(|| weprintln!("{}: {}: {}", source, query, e));
             }
         }
 
@@ -582,7 +582,7 @@ impl Response {
     fn import_or_emit(sequoia: &Sequoia,
                       output: Option<(&mut dyn std::io::Write, Option<&Path>)>,
                       binary: bool,
-                      certs: BTreeMap<Fingerprint, (Cert, BTreeSet<Method>)>)
+                      certs: BTreeMap<Fingerprint, (Cert, BTreeSet<Source>)>)
                       -> Result<(), Error>
     {
         make_qprintln!(sequoia.config.quiet());
@@ -591,16 +591,16 @@ impl Response {
                   certs.len().of("certificate"));
 
         let mut certs = certs.into_values()
-            .map(|(cert, methods)| {
+            .map(|(cert, sources)| {
                 let userid = sequoia.best_userid(&cert, true);
-                (userid, cert, methods)
+                (userid, cert, sources)
             })
             .collect::<Vec<_>>();
 
         // Reverse sort, i.e., most authenticated first.
         certs.sort_unstable_by_key(|cert| usize::MAX - cert.0.trust_amount());
 
-        for (i, (userid, cert, methods)) in certs.iter().enumerate() {
+        for (i, (userid, cert, sources)) in certs.iter().enumerate() {
             if i > 0 {
                 qprintln!();
             }
@@ -669,7 +669,7 @@ impl Response {
             }
 
             qprintln!(initial_indent = "   - ", "found via: {}",
-                      methods.into_iter().map(|m| m.to_string())
+                      sources.into_iter().map(|m| m.to_string())
                       .collect::<Vec<_>>().join(", "));
         }
 
@@ -728,10 +728,10 @@ pub mod error {
     #[non_exhaustive]
     #[derive(thiserror::Error, Debug, Clone)]
     #[error("Error executing query {} against {}",
-            .query, .method)]
+            .query, .source)]
     pub struct ExecutingQuery {
         pub query: Query,
-        pub method: Method,
+        pub source: Source,
         #[source]
         pub error: Arc<anyhow::Error>,
     }
@@ -1206,7 +1206,7 @@ impl<'a> Builder<'a> {
                 // Map anyhow::Error to Error.
                 let massage_query_results = |results: Result<Vec<Result<Cert>>>,
                                              query: Query,
-                                             method: Method|
+                                             source: Source|
                     -> Result<Vec<Result<Cert, Error>>, Error>
                 {
                     let results = match results {
@@ -1216,7 +1216,7 @@ impl<'a> Builder<'a> {
                                 error::OperationalError::ExecutingQuery(
                                     error::ExecutingQuery {
                                         query: query.clone(),
-                                        method: method.clone(),
+                                        source: source.clone(),
                                         error: err.into(),
                                     })));
                         }
@@ -1232,7 +1232,7 @@ impl<'a> Builder<'a> {
                                         error::OperationalError::ExecutingQuery(
                                             error::ExecutingQuery {
                                                 query: query.clone(),
-                                                method: method.clone(),
+                                                source: source.clone(),
                                                 error: err.into(),
                                             })))
                                 }
@@ -1250,7 +1250,7 @@ impl<'a> Builder<'a> {
                         )]
                         for ks in servers.iter().cloned() {
                             let query = query.clone();
-                            let method = Method::KeyServer(
+                            let source = Source::KeyServer(
                                 ks.url().as_str().to_string());
                             pb.inc_length(1);
                             requests.spawn(async move {
@@ -1260,11 +1260,11 @@ impl<'a> Builder<'a> {
                                     Query::Url(_) => unreachable!(),
                                 };
                                 let results = massage_query_results(
-                                    results, query.clone(), method.clone());
+                                    results, query.clone(), source.clone());
                                 Response {
                                     query,
                                     results,
-                                    method,
+                                    source,
                                 }
                             });
                         }
@@ -1281,12 +1281,12 @@ impl<'a> Builder<'a> {
                             let results =
                                 wkd::get(&http_client, &a).await;
                             let results = massage_query_results(
-                                results, query.clone(), Method::WKD);
+                                results, query.clone(), Source::WKD);
 
                             Response {
                                 query,
                                 results,
-                                method: Method::WKD,
+                                source: Source::WKD,
                             }
                         });
                     }
@@ -1300,11 +1300,11 @@ impl<'a> Builder<'a> {
                         requests.spawn(async move {
                             let results = dane::get(&a).await;
                             let results = massage_query_results(
-                                results, query.clone(), Method::DANE);
+                                results, query.clone(), Source::DANE);
                             Response {
                                 query,
                                 results,
-                                method: Method::DANE,
+                                source: Source::DANE,
                             }
                         });
                     }
@@ -1317,7 +1317,7 @@ impl<'a> Builder<'a> {
                         let url = url.clone();
                         pb.inc_length(1);
                         requests.spawn(async move {
-                            let method = Method::Http(url.clone());
+                            let source = Source::Http(url.clone());
 
                             let results = match http_client.get(url.clone()).send().await
                             {
@@ -1329,11 +1329,11 @@ impl<'a> Builder<'a> {
                                 Err(e) => Err(e.into()),
                             };
                             let results = massage_query_results(
-                                results, query.clone(), method.clone());
+                                results, query.clone(), source.clone());
                             Response {
                                 query,
                                 results,
-                                method,
+                                source,
                             }
                         });
                     }
@@ -1356,12 +1356,12 @@ impl<'a> Builder<'a> {
                             Query::Url(_) => return,
                         }.map(|r| r.into_iter().map(|c| c.to_cert().cloned()).collect());
                         let results = massage_query_results(
-                            results, query.clone(), Method::CertStore);
+                            results, query.clone(), Source::CertStore);
                         requests.spawn(async move {
                             Response {
                                 query,
                                 results,
-                                method: Method::CertStore,
+                                source: Source::CertStore,
                             }
                         });
                     }
