@@ -306,8 +306,10 @@ impl Query {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Method {
+/// The backend.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Method {
     KeyServer(String),
     WKD,
     DANE,
