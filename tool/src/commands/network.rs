@@ -30,7 +30,7 @@ use sequoia::cert_store;
 use cert_store::Store;
 
 use sequoia::network::http_client;
-use sequoia::network::search;
+use sequoia::network::search::Query;
 use sequoia::types::TrustThreshold;
 
 use crate::{
@@ -40,6 +40,7 @@ use crate::{
 };
 use crate::common::password;
 use crate::cli;
+use crate::output::network::search::Stream;
 
 pub fn dispatch(sq: Sq, c: cli::network::Command, matches: &ArgMatches)
                 -> Result<()>
@@ -80,13 +81,8 @@ pub fn dispatch_search(sq: Sq, c: cli::network::search::Command)
         matches!(c.servers_source.unwrap(),
                  clap::parser::ValueSource::DefaultValue);
 
-    let http_client = http_client()?;
     let servers = sq.config()
-        .resolve_key_servers(&c.servers, c.servers_source)
-        .map(|uri| KeyServer::with_client(uri, http_client.clone())
-             .with_context(|| format!("Malformed keyserver URI: {}", uri))
-             .map(Arc::new))
-        .collect::<Result<Vec<_>>>()?;
+        .resolve_key_servers(&c.servers, c.servers_source);
 
     let iterations =
         sq.config().resolve_network_search_iterations(
@@ -98,25 +94,40 @@ pub fn dispatch_search(sq: Sq, c: cli::network::search::Command)
         sq.config().resolve_network_search_use_dane(
             c.use_dane, c.use_dane_source);
 
-    let mut output_;
-    let output_path_;
-    let output = if let Some(output) = c.output.as_ref() {
-        output_ = output.create_safe(&sq)?;
-        output_path_ = output.path();
-        Some((&mut output_ as &mut _, output_path_.map(|p| p.as_path())))
+    let queries = if c.all {
+        Query::all_certs(&sq.sequoia)?
     } else {
-        None
+        Query::parse(&c.query)?
+    };
+
+    let mut output_;
+    let (output, output_path) = if let Some(output) = c.output.as_ref() {
+        output_ = output.create_safe(&sq)?;
+        let output_path = output.path().map(|p| p.clone());
+        (Some(&mut output_ as &mut _), Some(output_path))
+    } else {
+        (None, None)
     };
 
     let prompt = password::Prompt::new(&sq, true);
 
     let rt = tokio::runtime::Runtime::new()?;
+
+    let mut stream = Stream::new(
+        &sq,
+        default_servers,
+        output_path);
+
     rt.block_on(async {
-        search::search(
-            &sq.sequoia, sq.batch, iterations, default_servers, servers,
-            use_wkd, use_dane, c.all, c.query,
-            output, prompt).await
-    })
+        sq.sequoia.network_search()
+            .iterations(iterations)
+            .set_key_servers(servers)
+            .query_wkd(use_wkd)
+            .query_dane(use_dane)
+            .search(queries, output, &mut stream, prompt).await
+    })?;
+
+    Ok(())
 }
 
 pub fn dispatch_keyserver(
@@ -131,35 +142,52 @@ pub fn dispatch_keyserver(
 
     let servers = sq.config()
         .resolve_key_servers(&c.servers, Some(servers_source))
-        .map(|uri| KeyServer::with_client(uri, http_client()?)
-             .with_context(|| format!("Malformed keyserver URI: {}", uri))
-             .map(Arc::new))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
 
     use crate::cli::network::keyserver::Subcommands::*;
     match c.subcommand {
         Search(c) => {
-            let mut output_;
-            let output_path_;
-            let output = if let Some(output) = c.output.as_ref() {
-                output_ = output.create_safe(&sq)?;
-                output_path_ = output.path();
-                Some((&mut output_ as &mut _, output_path_.map(|p| p.as_path())))
+            let queries = if c.all {
+                Query::all_certs(&sq.sequoia)?
             } else {
-                None
+                Query::parse_keyserver_queries(&c.query)?
+            };
+
+            let mut output_;
+            let (output, output_path) = if let Some(output) = c.output.as_ref() {
+                output_ = output.create_safe(&sq)?;
+                let output_path = output.path().map(|p| p.clone());
+                (Some(&mut output_ as &mut _), Some(output_path))
+            } else {
+                (None, None)
             };
 
             let prompt = password::Prompt::new(&sq, true);
 
+            let mut stream = Stream::new(
+                &sq,
+                default_servers,
+                output_path);
+
             let rt = tokio::runtime::Runtime::new()?;
 
             rt.block_on(async {
-                search::keyserver_search(
-                    &sq.sequoia, sq.batch, default_servers, servers,
-                    c.all, c.query, output, prompt).await
+                sq.sequoia.network_search()
+                    .iterations(1)
+                    .set_key_servers(servers)
+                    .clear_sources()
+                    .query_key_servers(true)
+                    .search(queries, output, &mut stream, prompt).await
             })?;
         }
         Publish(c) => {
+            let servers = servers
+                .into_iter()
+                .map(|uri| KeyServer::with_client(uri, http_client()?)
+                     .with_context(|| format!("Malformed keyserver URI: {}", uri))
+                     .map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+
             let rt = tokio::runtime::Runtime::new()?;
 
             rt.block_on(async {
@@ -245,24 +273,36 @@ pub fn dispatch_wkd(sq: Sq, c: cli::network::wkd::Command)
     use crate::cli::network::wkd::Subcommands::*;
     match c.subcommand {
         Search(c) => {
-            let mut output_;
-            let output_path_;
-            let output = if let Some(output) = c.output.as_ref() {
-                output_ = output.create_safe(&sq)?;
-                output_path_ = output.path();
-                Some((&mut output_ as &mut _, output_path_.map(|p| p.as_path())))
+            let queries = if c.all {
+                Query::all_addresses(&sq.sequoia)?
             } else {
-                None
+                Query::parse_addresses(&c.addresses)?
+            };
+
+            let mut output_;
+            let (output, output_path) = if let Some(output) = c.output.as_ref() {
+                output_ = output.create_safe(&sq)?;
+                let output_path = output.path().map(|p| p.clone());
+                (Some(&mut output_ as &mut _), Some(output_path))
+            } else {
+                (None, None)
             };
 
             let prompt = password::Prompt::new(&sq, true);
 
+            let mut stream = Stream::new(
+                &sq,
+                true,
+                output_path);
+
             let rt = tokio::runtime::Runtime::new()?;
 
             rt.block_on(async {
-                search::wkd_search(
-                    &sq.sequoia, sq.batch, c.all, c.addresses,
-                    output, prompt).await
+                sq.sequoia.network_search()
+                    .iterations(1)
+                    .clear_sources()
+                    .query_wkd(true)
+                    .search(queries, output, &mut stream, prompt).await
             })?;
         }
         Publish(mut c) => {
@@ -610,24 +650,36 @@ pub fn dispatch_dane(sq: Sq, c: cli::network::dane::Command)
             }
         },
         Search(c) => {
-            let mut output_;
-            let output_path_;
-            let output = if let Some(output) = c.output.as_ref() {
-                output_ = output.create_safe(&sq)?;
-                output_path_ = output.path();
-                Some((&mut output_ as &mut _, output_path_.map(|p| p.as_path())))
+            let queries = if c.all {
+                Query::all_addresses(&sq.sequoia)?
             } else {
-                None
+                Query::parse_addresses(&c.addresses)?
+            };
+
+            let mut output_;
+            let (output, output_path) = if let Some(output) = c.output.as_ref() {
+                output_ = output.create_safe(&sq)?;
+                let output_path = output.path().map(|p| p.clone());
+                (Some(&mut output_ as &mut _), Some(output_path))
+            } else {
+                (None, None)
             };
 
             let prompt = password::Prompt::new(&sq, true);
 
+            let mut stream = Stream::new(
+                &sq,
+                true,
+                output_path);
+
             let rt = tokio::runtime::Runtime::new()?;
 
             rt.block_on(async {
-                search::dane_search(
-                    &sq.sequoia, sq.batch, c.all, c.addresses,
-                    output, prompt).await
+                sq.sequoia.network_search()
+                    .iterations(1)
+                    .clear_sources()
+                    .query_dane(true)
+                    .search(queries, output, &mut stream, prompt).await
             })?;
         }
     }

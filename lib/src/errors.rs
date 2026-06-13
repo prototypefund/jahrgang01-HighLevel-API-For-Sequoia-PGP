@@ -38,7 +38,7 @@ pub enum SystemError {
     CertStoreDisabled,
 
     #[error("Error opening the cert store: {}", .0)]
-    CertStoreError(Arc<anyhow::Error>),
+    CertStoreError(#[source] Arc<anyhow::Error>),
 
     #[error("Home disabled: can't save certificate")]
     HomeDisabled,
@@ -60,6 +60,16 @@ macro_rules! sys {
         |err| {
             Error::SystemError(
                 $crate::SystemError::Other(err.into()))
+        }
+    }
+}
+
+macro_rules! op {
+    () => {
+        |err| {
+            Error::OperationalError(
+                error::OperationalError::Other(
+                    Arc::new(anyhow::Error::from(err))))
         }
     }
 }
