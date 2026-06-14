@@ -1,4 +1,155 @@
-//! Network services.
+//! Search for certificates on the network.
+//!
+//! Searches for certificates on key servers
+//! ([`keys.openpgp.org`](https://keys.openpgp.org),
+//! [`keys.mailvelope.com`](https://keys.mailvelope.com), [Proton's
+//! key server](https://proton.me), [the SKS key server
+//! network](https://spider.pgpkeys.eu/) and [Ubuntu's key
+//! server](https://keyserver.ubuntu.com/)), in WKDs, using DANE, and
+//! in web pages.
+//!
+//! By default, the search function checks all of these sources in
+//! parallel, and uses the results to make additional queries.  For
+//! instance, when searching by fingerprint, it is not possible to
+//! search in WKDs or using DANE, because those can only be searched
+//! by email address.  To work around this, after finding a
+//! certificate on a key server, the search function makes additional
+//! queries based on the self-signed user IDs.  By default, the
+//! function will iterate up to three times.  This results in a more
+//! complete view of the certificate.
+//!
+//! By checking multiple sources, the search function is more
+//! resilient to an attacker who wants to withhold information: the
+//! attacker needs to control many sources, not just one to trick the
+//! victim.
+//!
+//! Note: this approach means that even when searching by fingerprint,
+//! the search function may return other certificates.
+//!
+//! When certificates are downloaded from well-known authorities, like
+//! a verifying key server, WKD or DANE, a so-called shadow CA (see
+//! [`Ca`]) certify the returned bindings.  The shadow CAs are local
+//! certificates, which are minimally trusted (although the user can
+//! change this).  By default, this is not enough to authenticate a
+//! binding, but it does provide the user some information, which they
+//! can use to make a more informed decision.
+//!
+//! # Examples
+//!
+//! Search for certificates by email address ([`Query`]) and
+//! automatically add the results to the certificate store:
+//!
+//! ```rust
+//! use sequoia::Sequoia;
+//! use sequoia::network::search::Query;
+//! use sequoia::prompt::Cancel;
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! # let rt = tokio::runtime::Runtime::new()
+//! #   .expect("can create tokio run time");
+//! #
+//! # let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+//! #
+//! # let alice = sq.key_generate()
+//! #     .email("alice@example.org")
+//! #     .without_password()
+//! #     .generate(Cancel::new(), None)
+//! #     .expect("can generate a key");
+//! #
+//! # rt.block_on(async {
+//! sq.network_search()
+//! #   .clear_sources()
+//! #   .query_cert_store(true)
+//!     .search(
+//!         vec![Query::Address("alice@example.org".to_string())],
+//!         // Don't write to a file; write certificates to the
+//!         // certificate store.
+//!         None,
+//!         // Don't stream the results.  (See below.)
+//!         (),
+//!         // If a shadow CA is password protected, don't prompt for
+//!         // a password; ignore it;
+//!         Cancel::new())
+//!     .await?;
+//! # Ok::<(), anyhow::Error>(())
+//! # })?;
+//! # Ok(()) }
+//! ```
+//!
+//! As above, but display a progress bar, and show the certificates as
+//! they are fetched by implementing [`Stream`] and matching on the
+//! relevant [`Output`] variants:
+//!
+//! ```
+//! use sequoia::Sequoia;
+//! use sequoia::network::search::Query;
+//! use sequoia::network::search;
+//! use sequoia::prompt::Cancel;
+//!
+//! struct Stream {
+//!     requests: usize,
+//!     responses: usize,
+//! }
+//!
+//! impl search::Stream for Stream {
+//!     fn output(&mut self, params: &search::Params, output: search::Output)
+//!         -> Result<(), anyhow::Error>
+//!     {
+//!         match output {
+//!             // Display a primitive progress bar.
+//!             search::Output::RequestQueued(_) => {
+//!                 self.requests += 1;
+//!                 eprintln!("{}/{}", self.responses, self.requests);
+//!             }
+//!             search::Output::Response(_) => {
+//!                 self.responses += 1;
+//!                 eprintln!("{}/{}", self.responses, self.requests);
+//!             }
+//!
+//!             search::Output::CertResult(result) => {
+//!                 eprintln!("Got {}", result.cert.fingerprint());
+//!             }
+//!             _ => (),
+//!         }
+//!         // Return an error to abort; `Ok` to continue.
+//!         Ok(())
+//!     }
+//! }
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! # let rt = tokio::runtime::Runtime::new()
+//! #   .expect("can create tokio run time");
+//! #
+//! # let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+//! #
+//! # let alice = sq.key_generate()
+//! #     .email("alice@example.org")
+//! #     .without_password()
+//! #     .generate(Cancel::new(), None)
+//! #     .expect("can generate a key");
+//! #
+//! # rt.block_on(async {
+//! sq.network_search()
+//! #   .clear_sources()
+//! #   .query_cert_store(true)
+//!     .search(
+//!         vec![Query::Address("alice@example.org".to_string())],
+//!         // Don't write to a file; write certificates to the
+//!         // certificate store.
+//!         None,
+//!         // Don't stream the results.  (See below.)
+//!         (),
+//!         // If a shadow CA is password protected, don't prompt for
+//!         // a password; ignore it;
+//!         Cancel::new())
+//!     .await?;
+//! # Ok::<(), anyhow::Error>(())
+//! # })?;
+//! # Ok(()) }
+//! ```
+//!
+//! Alternatively, you can pass `&mut Vec<Output>` to gather the
+//! output and inspect to inspect it afterwards.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -178,6 +329,21 @@ impl Query {
             _ => None,
         }
     }
+
+    fn check(&self) -> Result<(), Error> {
+        if let Query::Address(email) = self {
+            UserID::from(&format!("<{}>", email)[..]).email()
+                .map_err(|err| {
+                    Error::ArgumentError(
+                        error::ArgumentError::MalformedQuery(
+                            error::MalformedQuery {
+                                query: self.clone(),
+                                error: err.into(),
+                            }))
+                })?;
+        }
+        Ok(())
+    }
 }
 
 /// The source of a request.
@@ -290,6 +456,17 @@ impl Stream for () {
 pub mod error {
     use super::*;
 
+    /// The query is invalid.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Malformed query: {:?}", .query)]
+    pub struct MalformedQuery {
+        pub query: Query,
+
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
     /// The specified key server is invalid.
     #[non_exhaustive]
     #[derive(thiserror::Error, Debug, Clone)]
@@ -307,6 +484,9 @@ pub mod error {
     #[non_exhaustive]
     #[derive(thiserror::Error, Debug, Clone)]
     pub enum ArgumentError {
+        #[error(transparent)]
+        MalformedQuery(MalformedQuery),
+
         #[error(transparent)]
         MalformedKeyserverUri(MalformedKeyserverUri),
 
@@ -576,6 +756,15 @@ pub enum Output {
     /// This error is unrecoverable, and the rest of the operation
     /// will be aborted.
     OperationalError(error::OperationalError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    SystemError(SystemError),
 
     /// Errors related to incorrectly calling the function.
     ///
@@ -973,28 +1162,43 @@ impl<'a> Builder<'a> {
     {
         let mut stream = Box::new(stream) as Box<dyn Stream>;
 
-        let result = self.search_(queries, output, &mut stream, prompt).await;
+        let mut report = output::Report::new();
 
-        match result {
-            Ok(report) => {
-                // Emit the report.
-                stream.output(
-                    self.params(),
-                    Output::Report(report))
-                    .map_err(|err| Error::StreamOutputError(err))?;
+        let result = self.search_(
+            queries, output, &mut stream, prompt, &mut report).await;
+
+        let result = match result {
+            Ok(()) => {
                 Ok(())
             }
-            Err(err) => {
-                if let &Error::StreamOutputError(_) = &err {
-                } else {
-                    stream.output(
-                        self.params(),
-                        Output::Report(output::Report::new()))
-                        .map_err(|err| Error::StreamOutputError(err))?;
-                }
-                Err(err)
+            Err(Error::ArgumentError(err)) => {
+                stream.output(&self.params, Output::ArgumentError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::ArgumentError(err))
             }
-        }
+            Err(Error::SystemError(err)) => {
+                stream.output(&self.params, Output::SystemError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::SystemError(err))
+            }
+            Err(Error::OperationalError(err)) => {
+                stream.output(&self.params, Output::OperationalError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::OperationalError(err))
+            }
+            Err(err @ Error::StreamOutputError(_)) => {
+                // Return immediately; don't emit the report.
+                return Err(err);
+            }
+        };
+
+        // Emit the report.
+        stream.output(
+            self.params(),
+            Output::Report(report))
+            .map_err(|err| Error::StreamOutputError(err))?;
+
+        result
     }
 
     /// Search for certificates on the network.
@@ -1002,8 +1206,9 @@ impl<'a> Builder<'a> {
                         mut queries: Vec<Query>,
                         output: Option<&mut dyn std::io::Write>,
                         stream: &mut Box<dyn Stream + 'a>,
-                        prompt: P)
-        -> Result<output::Report, Error>
+                        prompt: P,
+                        report: &mut output::Report)
+        -> Result<(), Error>
     where
         P: Prompt
     {
@@ -1017,6 +1222,10 @@ impl<'a> Builder<'a> {
             query_web,
             query_cert_store,
         } = &self.params;
+
+        for q in queries.iter() {
+            q.check()?;
+        }
 
         if output.is_none() {
             // We're going to save the output to the certificate store.
@@ -1040,8 +1249,6 @@ impl<'a> Builder<'a> {
         let mut seen_ids = HashSet::new();
         let mut seen_urls = HashSet::new();
         let mut certs = BTreeMap::new();
-
-        let mut report = output::Report::new();
 
         let servers = if query_key_servers {
             servers
@@ -1576,6 +1783,358 @@ impl<'a> Builder<'a> {
             }
         }
 
-        Ok(report)
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::BTreeSet;
+
+    use crate::prompt::Cancel;
+
+    fn check(_sequoia: &Sequoia,
+             output: &[Output],
+             expect_success: bool,
+             expected_requests: Option<usize>,
+             expected_certs: &[Fingerprint])
+    {
+        let mut saw_error = false;
+        let mut saw_report = false;
+        let mut saw_requests: BTreeSet<usize> = BTreeSet::new();
+        let mut saw_responses: BTreeSet<usize> = BTreeSet::new();
+        let mut saw_start_of_results = false;
+        let mut saw_certs: BTreeSet<Fingerprint> = BTreeSet::new();
+        let mut saw_end_of_results = false;
+
+        eprintln!("Checking output...");
+
+        use Output::*;
+        for output in output.into_iter() {
+            match output {
+                ArgumentError(err) => {
+                    // No argument errors.
+                    eprintln!("  - argument error: {}", err);
+                    assert!(! saw_error);
+                    saw_error = true;
+                    assert!(! saw_report);
+                }
+                SystemError(err) => {
+                    eprintln!("  - system error: {}", err);
+                    // Currently system errors only happen at the
+                    // beginning (although this is not part of the API
+                    // contract).
+                    assert!(! saw_error);
+                    saw_error = true;
+                    assert!(! saw_report);
+                }
+                OperationalError(err) => {
+                    eprintln!("  - operational error: {}", err);
+                    // An operational error can happen at any time.
+                    assert!(! saw_error);
+                    saw_error = true;
+                    assert!(! saw_report);
+                }
+                RequestQueued(request) => {
+                    eprintln!("  - request queued");
+                    eprintln!("    - query: {}", request.query);
+                    eprintln!("    - source: {}", request.source);
+                    eprintln!("    - request: {}", request.request);
+                    assert!(! saw_error);
+                    assert!(saw_responses.len() <= saw_requests.len());
+                    assert!(! saw_requests.contains(&request.request));
+                    assert!(! saw_report);
+                    saw_requests.insert(request.request);
+                }
+                Response(response) => {
+                    eprintln!("  - response:");
+                    eprintln!("    - query: {}", response.query);
+                    eprintln!("    - source: {}", response.source);
+                    eprintln!("    - request: {}", response.request);
+                    eprintln!("    - cert results: {}",
+                              match &response.results {
+                                  Ok(certs) => {
+                                      certs.iter()
+                                          .map(|cert| {
+                                              match cert {
+                                                  Ok(c) => c.fingerprint().to_string(),
+                                                  Err(err) => err.to_string()
+                                              }
+                                          })
+                                          .collect::<Vec<String>>()
+                                          .join("\n      ")
+                                  }
+                                  Err(err) => err.to_string(),
+                              });
+                    assert!(! saw_error);
+                    assert!(saw_responses.len() <= saw_requests.len());
+                    assert!(saw_requests.contains(&response.request));
+                    assert!(! saw_report);
+                    saw_responses.insert(response.request);
+                    }
+                StartOfResults => {
+                    eprintln!("  - start of results");
+                    assert!(! saw_error);
+                    assert!(! saw_start_of_results);
+                    assert!(! saw_end_of_results);
+                    assert!(! saw_report);
+                    saw_start_of_results = true;
+                }
+                CertResult(cert) => {
+                    eprintln!("  - cert result: {}", cert.cert.fingerprint());
+                    assert!(! saw_error);
+                    assert!(saw_start_of_results);
+                    assert!(! saw_end_of_results);
+                    assert!(! saw_report);
+                    let not_yet_seen = saw_certs.insert(cert.cert.fingerprint());
+                    assert!(not_yet_seen);
+                }
+                EndOfResults => {
+                    eprintln!("  - end of results");
+                    assert!(! saw_error);
+                    assert!(saw_start_of_results);
+                    assert!(! saw_end_of_results);
+                    assert!(! saw_report);
+                    saw_end_of_results = true;
+                }
+                Report(report) => {
+                    eprintln!("  - report: {:?}", report);
+                    assert!(! saw_report);
+
+                    saw_report = true;
+                }
+            }
+        }
+
+        if expect_success {
+            assert!(! saw_error);
+            assert!(saw_start_of_results);
+            assert!(saw_end_of_results);
+        } else {
+            assert!(saw_error);
+        }
+
+        assert_eq!(saw_responses.len(), saw_requests.len());
+        assert_eq!(saw_responses, saw_requests);
+
+        if let Some(expected_requests) = expected_requests {
+            assert_eq!(saw_requests.len(), expected_requests);
+        }
+
+        let expected_certs
+            = BTreeSet::from_iter(expected_certs.into_iter().cloned());
+        for c in expected_certs.difference(&saw_certs) {
+            eprintln!("Didn't see {}", c);
+        }
+        for c in saw_certs.difference(&expected_certs) {
+            eprintln!("Unexpectedly saw {}", c);
+        }
+        assert_eq!(saw_certs, expected_certs);
+
+        assert!(saw_report);
+    }
+
+    #[test]
+    fn no_results() {
+        let rt = tokio::runtime::Runtime::new()
+            .expect("can create tokio run time");
+
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let mut output = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("alice@example.org".to_string())],
+                    None,
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect("should succeed");
+        });
+        check(&sq, &output, true, Some(1), &[]);
+
+        let mut output = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("invalid@alice@example.org".to_string())],
+                    None,
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect_err("should fail on invalid address");
+        });
+        check(&sq, &output, false, Some(0), &[]);
+    }
+
+    #[test]
+    fn no_cert_store() {
+        let rt = tokio::runtime::Runtime::new()
+            .expect("can create tokio run time");
+
+        // Stateless => no cert store.
+        let sq = Sequoia::builder().stateless().build().unwrap();
+
+        let mut output = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("alice@example.org".to_string())],
+                    None,
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect_err("should fail with no cert store");
+        });
+        check(&sq, &output, false, Some(0), &[]);
+        // The error should be second to last and followed by the
+        // report.
+        assert!(matches!(
+            output[output.len() - 2],
+            Output::SystemError(
+                SystemError::CertStoreDisabled)));
+        assert!(matches!(
+            output[output.len() - 1],
+            Output::Report(_)));
+
+        // Write to a file.
+        let mut output = Vec::new();
+        let mut keyring = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("alice@example.org".to_string())],
+                    Some(&mut keyring),
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect("should succeed");
+        });
+        check(&sq, &output, true, Some(0), &[]);
+    }
+
+    #[test]
+    fn spider() {
+        let rt = tokio::runtime::Runtime::new()
+            .expect("can create tokio run time");
+
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let alice1 = sq.key_generate()
+            .email("alice@example.org")
+            .email("alice@other.org")
+            .without_password()
+            .generate(
+                Cancel::new(),
+                None)
+            .expect("can generate key");
+
+        let _bob = sq.key_generate()
+            .email("bob@example.org")
+            .without_password()
+            .generate(
+                Cancel::new(),
+                None)
+            .expect("can generate key");
+
+        // Search for alice@example.org.
+        let mut output = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("alice@example.org".to_string())],
+                    None,
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect("should succeed");
+        });
+        // Looking up alice@example.org generates queries for
+        // alice@other.org and the fingerprint.
+        check(&sq, &output, true, Some(3), &[ alice1.cert.fingerprint() ]);
+
+        // Do the same, but only do a single iterations.
+        let mut output = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .iterations(1)
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("alice@example.org".to_string())],
+                    None,
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect("should succeed");
+        });
+        // Looking up alice@example.org shouldn't generate additional
+        // queries as we don't iterate.
+        check(&sq, &output, true, Some(1), &[ alice1.cert.fingerprint() ]);
+
+
+        let alice2 = sq.key_generate()
+            .email("alice@other.org")
+            .without_password()
+            .generate(
+                Cancel::new(),
+                None)
+            .expect("can generate key");
+
+        // Search for alice@example.org.
+        let mut output = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("alice@example.org".to_string())],
+                    None,
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect("should succeed");
+        });
+        // Looking up alice@example.org generates queries for
+        // alice@other.org and the fingerprint, and then
+        // alice@other.org resolves to the second certificate, which
+        // we also search for by fingerprint.
+        check(&sq, &output, true, Some(4),
+              &[
+                  alice1.cert.fingerprint(),
+                  alice2.cert.fingerprint(),
+              ]);
+
+        // Do the same, but only do a single iterations.
+        let mut output = Vec::new();
+        rt.block_on(async {
+            sq.network_search()
+                .clear_sources()
+                .iterations(1)
+                .query_cert_store(true)
+                .search(
+                    vec![Query::Address("alice@example.org".to_string())],
+                    None,
+                    &mut output,
+                    Cancel::new())
+                .await
+                .expect("should succeed");
+        });
+        // Looking up alice@example.org shouldn't generate additional
+        // queries as we don't iterate.
+        check(&sq, &output, true, Some(1), &[ alice1.cert.fingerprint() ]);
     }
 }
