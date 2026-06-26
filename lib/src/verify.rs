@@ -1,5 +1,37 @@
 //! Signature verification.
 //!
+//! A digital signature can be used to verify the authenticity and
+//! integrity of a message.  For instance, Alice may want to download
+//! the latest release of [Qubes OS].  To ensure that an adversary has
+//! not tampered with the release, she can check that the file that
+//! she received was signed by the Qubes OS release team's
+//! certificate.
+//!
+//! [Qubes OS]: https://www.qubes-os.org/
+//!
+//! Note that there are two steps to verify a signature: the signature
+//! must authenticate the document, and the signing certificate must
+//! be authenticated.  Checking that the signature authenticates the
+//! document without also authenticating the certificate does not
+//! prevent an attacker from modifying the data in transit.  If an
+//! adversary gains control of the server that serves the file and the
+//! signature, they can replace the file and the signature.  To detect
+//! this type of tampering, the user must also authenticate the
+//! certificate.
+//!
+//! There are several ways to authenticate a certificate.  You can
+//! check it directly by checking the certificate's fingerprint.  The
+//! most secure way to get the fingerprint is to ask the person who
+//! controls the certificate in-person for the certificate's
+//! fingerprint.  This has a lot of overhead, and is often
+//! impractical.  As such, depending on the user's threat model, it
+//! may be sufficient to check that multiple partially trusted
+//! websites display the same fingerprint.  Alternatively, you can
+//! check it indirectly by delegating the check to one or more
+//! certification authorities (CAs), like [`keys.openpgp.org`].
+//!
+//! [`keys.openpgp.org`]: https://keys.openpgp.org
+//!
 //! # Examples
 //!
 //! Verify a message and just get the verified message or a succinct
@@ -156,9 +188,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashSet, btree_map::{BTreeMap, Entry}};
 use std::io;
-use std::path::Path;
-use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use sequoia_openpgp::parse::buffered_reader;
 
@@ -183,10 +214,32 @@ use sequoia_wot::store::Store as _;
 
 use crate::Result;
 use crate::Sequoia;
+use crate::SystemError;
 use crate::decrypt;
 use crate::inspect::Kind;
 
 const TRACE: bool = false;
+
+/// Turns an error into an `Error::OperationalError::Other` unless it
+/// is already an `Error` in which case the `Error` is returned.
+macro_rules! op {
+    () => {
+        |err| {
+            match err.downcast::<Error>() {
+                Ok(err) => {
+                    // We already have an `Error`.  Just return it.
+                    err
+                },
+                Err(err) => {
+                    // Turn the err into an `Error::OperationalError`.
+                    Error::OperationalError(
+                        error::OperationalError::Other(
+                            Arc::new(err.into())))
+                }
+            }
+        }
+    }
+}
 
 /// The trait for collecting output.
 pub trait Stream {
@@ -201,6 +254,15 @@ where
 {
     fn output(&mut self, params: &Params, output: Output) -> Result<()> {
         self.as_mut().output(params, output)
+    }
+}
+
+impl<T> Stream for &mut T
+where
+    T: Stream + ?Sized
+{
+    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
+        (*self).output(params, output)
     }
 }
 
@@ -224,6 +286,9 @@ pub mod output {
     use super::*;
 
     /// Web of Trust-specific authentication information.
+    ///
+    /// This is used by [`signature_status::GoodChecksum`] and
+    /// [`signature_status::Verified`].
     #[non_exhaustive]
     #[derive(Debug, Clone)]
     pub struct WebOfTrust {
@@ -260,7 +325,7 @@ pub mod output {
         /// of trust, or the certificate is considered authenticated
         /// (see [`Builder::add_designated_signer`]).
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct Verified {
             /// The signature.
             pub sig: packet::Signature,
@@ -287,7 +352,7 @@ pub mod output {
         /// signer cannot be authenticated is no better than a
         /// checksum.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct GoodChecksum {
             /// The signature.
             pub sig: packet::Signature,
@@ -312,7 +377,7 @@ pub mod output {
         /// A certificate that includes the alleged issuer's key is
         /// not available.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct MissingKey {
             /// The signature.
             pub sig: packet::Signature,
@@ -323,7 +388,7 @@ pub mod output {
         /// There is no valid binding signature at the time the
         /// signature was created under the given policy.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct UnboundKey {
             /// The signature.
             pub sig: packet::Signature,
@@ -332,14 +397,14 @@ pub mod output {
             pub cert: Cert,
 
             /// The reason why the key is not bound.
-            pub error: anyhow::Error,
+            pub error: Arc<anyhow::Error>,
         }
 
         /// Bad key.
         ///
         /// We have a key, but it is not alive, etc.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct BadKey {
             /// The signature.
             pub sig: packet::Signature,
@@ -351,14 +416,14 @@ pub mod output {
             pub key: Fingerprint,
 
             /// The reason why the key is bad.
-            pub error: anyhow::Error,
+            pub error: Arc<anyhow::Error>,
         }
 
         /// Bad signature.
         ///
         /// We have a valid key, but the signature isn't valid.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct BadSignature {
             /// The signature.
             pub sig: packet::Signature,
@@ -370,7 +435,7 @@ pub mod output {
             pub key: Fingerprint,
 
             /// The reason why the signature isn't valid.
-            pub error: anyhow::Error,
+            pub error: Arc<anyhow::Error>,
         }
 
         /// Malformed signature.
@@ -378,18 +443,18 @@ pub mod output {
         /// The signature is malformed.  This could be because it does
         /// not include a signature creation subpacket.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct MalformedSignature {
             /// The signature.
             pub sig: packet::Signature,
 
             /// The reason why the signature is malformed.
-            pub error: anyhow::Error,
+            pub error: Arc<anyhow::Error>,
         }
 
         /// A signature that we failed to parse.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct UnknownSignature {
             /// The signature parsed into an [`Unknown`] packet.
             ///
@@ -406,16 +471,16 @@ pub mod output {
         /// version of `sequoia_openpgp` than your code is prepared
         /// for.
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct Unknown {
             /// The unknown `VerificationResult` as an error.
-            pub error: anyhow::Error,
+            pub error: Arc<anyhow::Error>,
         }
     }
 
     /// A signature's verification status.
     #[non_exhaustive]
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub enum SignatureStatus {
         Verified(signature_status::Verified),
         GoodChecksum(signature_status::GoodChecksum),
@@ -530,7 +595,7 @@ pub mod output {
     /// signature.  This could be displayed under more information or
     /// as warnings.
     #[non_exhaustive]
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub enum SignatureInfo {
         /// The signer's certificate can't be authenticated, because
         /// it has no user IDs.
@@ -539,7 +604,7 @@ pub mod output {
 
     /// A signature.
     #[non_exhaustive]
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct Signature {
         /// The signature's status.
         pub status: SignatureStatus,
@@ -604,7 +669,7 @@ pub mod output {
         ///
         /// See [`MessageLayer`].
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct SignatureLayer {
             pub sigs: Vec<Signature>,
         }
@@ -613,7 +678,7 @@ pub mod output {
         ///
         /// See [`MessageLayer`].
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct CompressionLayer {
             pub algo: CompressionAlgorithm,
         }
@@ -622,7 +687,7 @@ pub mod output {
         ///
         /// See [`MessageLayer`].
         #[non_exhaustive]
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct EncryptionLayer {
             pub sym_algo: SymmetricAlgorithm,
             pub aead_algo: Option<AEADAlgorithm>,
@@ -635,7 +700,7 @@ pub mod output {
     /// optional encryption, signing, and compression layers freely
     /// combined on top.
     #[non_exhaustive]
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub enum MessageLayer {
         Signature(message_layer::SignatureLayer),
         Compression(message_layer::CompressionLayer),
@@ -648,7 +713,7 @@ pub mod output {
     /// message's structure; it does not include the message's
     /// content.
     #[non_exhaustive]
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct MessageStructure {
         pub layers: Vec<MessageLayer>,
     }
@@ -657,7 +722,7 @@ pub mod output {
     ///
     /// This includes summary statistics.
     #[non_exhaustive]
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct Report {
         /// Whether enough signatures could be verified.
         ///
@@ -705,16 +770,176 @@ pub mod output {
         /// See [`SignatureStatus::MalformedSignature`].
         pub broken_signatures: usize,
     }
+
+    impl Report {
+        pub(crate) fn new() -> Self {
+            Report {
+                authenticated: false,
+                authenticated_signatures: 0,
+                unauthenticated_signatures: 0,
+                uncheckable_signatures: 0,
+                broken_keys: 0,
+                bad_signatures: 0,
+                broken_signatures: 0,
+            }
+        }
+    }
 }
 
 /// The variants of this enum are the different types of output that
 /// [`inline_signature`](Builder::inline_signature) and
 /// [`detached_signature`](Builder::detached_signature) emit.
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Output {
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    ArgumentError(error::ArgumentError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    SystemError(SystemError),
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    OperationalError(error::OperationalError),
+
+    /// The message's structure.
+    ///
+    /// A valid OpenPGP message contains one literal data packet with
+    /// optional encryption, signing, and compression layers freely
+    /// combined on top.
+    ///
+    /// This is emitted after the message has been parsed.
     MessageStructure(output::MessageStructure),
+
+    /// Information about the decryption and verification.
+    ///
+    /// This data structure contains authentication information.
+    ///
+    /// This is always emitted at the end of the operation.
     Report(output::Report),
+}
+
+/// Data structures related to [`Error`].
+///
+/// The errors are divided into categories, and the categories contain
+/// more precise errors.  In this way, if you match on a category, and
+/// a new error is added you can still react.
+pub mod error {
+    use super::*;
+
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    pub enum ArgumentError {
+        #[error(transparent)]
+        Other(Arc<anyhow::Error>),
+    }
+
+    /// Expected a detached signature, but got something else.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Input is not a detached signature")]
+    pub struct NotADetachedSignature {
+        /// The kind of detected data.
+        ///
+        /// Similar to `file(1)`, this is a best guess and not a
+        /// guarantee.
+        pub kind: Kind,
+    }
+
+    /// Can't authenticate the signature.
+    ///
+    /// The signature is mathematically correct, but we could not
+    /// authenticate the signer according to the signing policy.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("{}",
+        if *.authenticated_signatures == 0 {
+            "Verification failed: could not authenticate any signatures"
+        } else {
+            "Verification failed: could not authenticate enough signatures"
+        })]
+    pub struct Unauthenticated {
+        /// The number of signatures from different authenticated
+        /// signers that we need to authenticate the signature.
+        pub need_signatures: usize,
+
+        /// The number of signatures from different authenticated
+        /// signers that we have.
+        pub authenticated_signatures: usize,
+    }
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    pub enum OperationalError {
+        #[error(transparent)]
+        NotADetachedSignature(NotADetachedSignature),
+
+        #[error(transparent)]
+        Unauthenticated(Unauthenticated),
+
+        #[error(transparent)]
+        Other(Arc<anyhow::Error>),
+    }
+}
+
+/// Errors related to verifying a message.
+///
+/// Errors are divided into categories and each category contains more
+/// precise errors.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub enum Error {
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    ArgumentError(#[from] error::ArgumentError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    #[error(transparent)]
+    SystemError(#[from] SystemError),
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[error(transparent)]
+    OperationalError(#[from] error::OperationalError),
+
+    /// If [`Stream::output`] returns an error, it is propagated here.
+    StreamOutputError(anyhow::Error),
 }
 
 impl Sequoia {
@@ -726,8 +951,6 @@ impl Sequoia {
         Builder {
             params: Params {
                 sequoia: self,
-                detached_sig_arg: None,
-                detached_sig_value: None,
                 signatures: 1,
                 designated_signers: None,
             }
@@ -743,9 +966,6 @@ impl Sequoia {
 #[derive(Clone)]
 pub struct Params<'sequoia> {
     pub(crate) sequoia: &'sequoia Sequoia,
-    // XXX transitional: Remove once we fix Kind::identify.
-    pub(crate) detached_sig_arg: Option<String>,
-    pub(crate) detached_sig_value: Option<PathBuf>,
     pub(crate) signatures: usize,
     pub(crate) designated_signers: Option<Vec<Cert>>,
 }
@@ -756,13 +976,31 @@ impl<'sequoia> Params<'sequoia> {
         self.sequoia
     }
 
-    /// Returns the number of signatures that have to be authenticated
-    /// for the verification to succeed.
+    /// Returns the number of required authenticated signatures.
+    ///
+    /// By default there must be one authenticated signature.  Note: a
+    /// mathematically correct signature is not considered
+    /// authenticated; at least one of the user IDs on the signer's
+    /// certificate must also be fully authenticated.
     pub fn signatures(&self) -> usize {
         self.signatures
     }
 
-    /// Returns the set of designated signers.
+    /// Returns the designated signers.
+    ///
+    /// If not `None`, the specified designated signers (and no other
+    /// certificates) are considered authenticated.
+    ///
+    /// By default, a certificate is authenticated using the web of
+    /// trust using certificates from the certificate store (unless
+    /// disabled with [`SequoiaBuilder::stateless`]) and any
+    /// configured keyrings (see [`SequoiaBuiler::add_keyring`]).  If
+    /// this parameter is `Some`, then the use of the web of trust is
+    /// disabled, and verify only considers signatures by the
+    /// specified certificates.
+    ///
+    ///   [`SequoiaBuilder::stateless`]: crate::SequoiaBuilder::stateless
+    ///   [`SequoiaBuiler::add_keyring`]: crate::SequoiaBuilder::add_keyring
     pub fn designated_signers(&self) -> Option<&[Cert]> {
         self.designated_signers.as_deref()
     }
@@ -773,6 +1011,7 @@ impl<'sequoia> Params<'sequoia> {
 /// Verify signatures.
 ///
 /// This command builder is used to verify signatures.
+#[derive(Clone)]
 pub struct Builder<'sequoia> {
     params: Params<'sequoia>,
 }
@@ -802,12 +1041,12 @@ impl<'sequoia> Builder<'sequoia> {
     /// The specified designated signers (and no other certificates)
     /// are considered authenticated.
     ///
-    /// By default, signer certificates are authenticated using the
-    /// web of trust using certificates from the certificate store
-    /// (unless disabled with [`SequoiaBuilder::stateless`]) and any
+    /// By default, a certificate is authenticated using the web of
+    /// trust using certificates from the certificate store (unless
+    /// disabled with [`SequoiaBuilder::stateless`]) and any
     /// configured keyrings (see [`SequoiaBuiler::add_keyring`]).
-    /// This disables the use of the web of trust and only considers
-    /// signatures by the specified certificates.
+    /// Setting this parameter disables the use of the web of trust
+    /// and only considers signatures by the specified certificates.
     ///
     ///   [`SequoiaBuilder::stateless`]: crate::SequoiaBuilder::stateless
     ///   [`SequoiaBuiler::add_keyring`]: crate::SequoiaBuilder::add_keyring
@@ -822,7 +1061,7 @@ impl<'sequoia> Builder<'sequoia> {
     ///
     /// If you specify an empty set of designated signers, then the
     /// web of trust will be disabled, and no signatures will be
-    /// authenticated.
+    /// authenticated unless you explicitly add some.
     pub fn add_designated_signers(mut self, certs: impl IntoIterator<Item=Cert>)
         -> Self
     {
@@ -836,79 +1075,71 @@ impl<'sequoia> Builder<'sequoia> {
         self
     }
 
-    /// XXX transitional: remove once presentation is moved back to
-    /// sq.
-    pub fn detached_args(mut self, detached_sig_arg: Option<&str>,
-                         detached_sig_value: &Path)
-        -> Self
-    {
-        self.params.detached_sig_arg
-            = detached_sig_arg.map(|a| a.to_string());
-        self.params.detached_sig_value = Some(detached_sig_value.to_path_buf());
-
-        self
-    }
-
-    /// Verifies an inline signing message.
+    /// Verifies an inline signed message.
     ///
     /// An inline-signed message is an OpenPGP message that includes
     /// one or more signatures and the signed data.  If the signatures
     /// and the data are stored separately, you have a detached
-    /// signature.
+    /// signature, which you can verify using
+    /// [`Builder::detached_signature`].
     ///
     /// Returns `Ok` if the message could be verified according to the
     /// policy.  (You can configure the signing policy using
     /// [`Builder::signatures`] and [`Builder::add_designated_signer`].)
     ///
     /// The verified data is written to `output`.  If you don't plan
-    /// to consume the verified data, you can pass pass an instance of
+    /// to consume the verified data, you can pass an instance of
     /// `std::io::Empty`, which is normally created by calling
     /// `std::io::empty`.  If you do plan to consume the verified
     /// data, you should not use the input, but save the output and
-    /// use that.  This avoids TOUTOC errors, and, accidentally using
-    /// the wrong data.
+    /// use that.  This avoids [TOCTOU] errors, and, accidentally
+    /// using the wrong data.
+    ///
+    /// [TOCTOU]: https://en.wikipedia.org/wiki/Time-of-check_to_time-of-use
     ///
     /// `stream` allows you to stream the status information.  If you
     /// don't want to stream the status information, you can pass a
-    /// mutable reference to a `Vec<Output>`.  If you don't care about
-    /// the status information, you can pass `()`.
+    /// `&mut Vec<Output>` to collect the output.  If you don't care
+    /// about the status information, you can pass `()`.
     pub fn inline_signature<I, O, S>(&self, input: I, output: O, stream: S)
-        -> Result<()>
+        -> Result<(), Error>
     where
         I: std::io::Read + Send + Sync,
         O: std::io::Write + Send + Sync,
         S: Stream,
 
     {
-        self.execute_stream(input, None::<std::io::Empty>, output, stream)
+        self.execute(input, None::<std::io::Empty>, output, stream)
     }
 
-    /// Verifies an inline signing message.
+    /// Verifies a detached signature.
     ///
-    /// An inline-signed message is an OpenPGP message that includes
-    /// one or more signatures and the signed data.  If the signatures
-    /// and the data are stored separately, you have a detached
-    /// signature.
+    /// A detached signature is an OpenPGP signature that is stored
+    /// separately from the signed data.  If the signature and the
+    /// data are stored together, you have an inline signature, which
+    /// you can verify using [`Builder::inline_signature`].
     ///
     /// Returns `Ok` if the message could be verified according to the
     /// policy.  (You can configure the signing policy using
     /// [`Builder::signatures`] and [`Builder::add_designated_signer`].)
     ///
     /// The verified data is written to `output`.  If you don't plan
-    /// to consume the verified data, you can pass pass an instance of
+    /// to consume the verified data, you can pass an instance of
     /// `std::io::Empty`, which is normally created by calling
     /// `std::io::empty`.  If you do plan to consume the verified
     /// data, you should not use the input, but save the output and
-    /// use that.  This avoids TOUTOC errors, and, accidentally using
-    /// the wrong data.
+    /// use that.  This avoids [TOCTOU] errors, and, accidentally
+    /// using the wrong data.
+    ///
+    /// [TOCTOU]: https://en.wikipedia.org/wiki/Time-of-check_to_time-of-use
     ///
     /// `stream` allows you to stream the status information.  If you
     /// don't want to stream the status information, you can pass a
-    /// mutable reference to a `Vec<Output>`.  If you don't care about
-    /// the status information, you can pass `()`.
+    /// `&mut Vec<Output>` to collect the output.  If you don't care
+    /// about the status information, you can pass `()`.
     pub fn detached_signature<I, D, O, S>(&self, input: I, detached: D,
                                           output: O, stream: S)
-        -> Result<()>
+        -> Result<(), Error>
     where
         I: std::io::Read + Send + Sync,
         D: std::io::Read + Send + Sync,
@@ -916,15 +1147,65 @@ impl<'sequoia> Builder<'sequoia> {
         S: Stream,
 
     {
-        self.execute_stream(input, Some(detached), output, stream)
+        self.execute(input, Some(detached), output, stream)
     }
 
     /// Execute the verifier with the configured parameters.
     ///
     /// Returns `Ok` if the message could be verified.
-    fn execute_stream<I, D, O, S>(&self, input: I, detached: Option<D>,
-                                  mut output: O, stream: S)
-        -> Result<()>
+    fn execute<I, D, O, S>(&self, input: I, detached: Option<D>,
+                           output: O, mut stream: S)
+        -> Result<(), Error>
+    where
+        I: std::io::Read + Send + Sync,
+        D: std::io::Read + Send + Sync,
+        O: std::io::Write + Send + Sync,
+        S: Stream,
+    {
+        let mut report = output::Report::new();
+        let result = self.execute_(input, detached, output, &mut stream,
+                                   &mut report);
+
+        let result = match result {
+            Ok(()) => {
+                Ok(())
+            }
+            Err(Error::ArgumentError(err)) => {
+                stream.output(&self.params, Output::ArgumentError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::ArgumentError(err))
+            }
+            Err(Error::SystemError(err)) => {
+                stream.output(&self.params, Output::SystemError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::SystemError(err))
+            }
+            Err(Error::OperationalError(err)) => {
+                stream.output(&self.params, Output::OperationalError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                Err(Error::OperationalError(err))
+            }
+            Err(err @ Error::StreamOutputError(_)) => {
+                // Stop immediately.
+                return Err(err);
+            }
+        };
+
+        stream.output(
+            self.params(),
+            Output::Report(report))
+            .map_err(|err| Error::StreamOutputError(err))?;
+
+        result
+    }
+
+    /// Execute the verifier with the configured parameters.
+    ///
+    /// Returns `Ok` if the message could be verified.
+    fn execute_<I, D, O, S>(&self, input: I, detached: Option<D>,
+                            mut output: O, stream: S,
+                            report: &mut output::Report)
+        -> Result<(), Error>
     where
         I: std::io::Read + Send + Sync,
         D: std::io::Read + Send + Sync,
@@ -934,8 +1215,6 @@ impl<'sequoia> Builder<'sequoia> {
         let &Builder {
             params: Params {
                 sequoia,
-                ref detached_sig_arg,
-                ref detached_sig_value,
                 signatures,
                 ref designated_signers,
             }
@@ -949,12 +1228,15 @@ impl<'sequoia> Builder<'sequoia> {
         };
 
         let mut detached = if let Some(ref mut sig) = detached {
-            let (kind, sig) = Kind::identify(sequoia, sig)?;
-            kind.expect_or_else(sequoia, "verify", Kind::DetachedSig,
-                                detached_sig_arg
-                                .as_deref()
-                                .unwrap_or("the detached signature"),
-                                detached_sig_value.as_deref())?;
+            let (kind, sig) = Kind::identify(sequoia, sig)
+                .map_err(op!())?;
+            if kind != Kind::DetachedSig {
+                return Err(Error::OperationalError(
+                    error::OperationalError::NotADetachedSignature(
+                        error::NotADetachedSignature {
+                            kind,
+                        })));
+            }
 
             Some(sig)
         } else {
@@ -967,28 +1249,36 @@ impl<'sequoia> Builder<'sequoia> {
             })));
 
         let mut helper = VerificationHelper::new(
-            sequoia, signatures, designated_signers.clone());
+            sequoia, signatures, designated_signers.clone(), report);
         helper.stream = Some((proxy, Cow::Borrowed(&self.params)));
         let helper = if let Some(ref mut dsig) = detached {
-            let mut v = DetachedVerifierBuilder::from_reader(dsig)?
-                .with_policy(sequoia.policy(), Some(sequoia.time()), helper)?;
-            v.verify_reader(input)?;
+            let mut v = DetachedVerifierBuilder::from_reader(dsig)
+                .map_err(op!())?
+                .with_policy(sequoia.policy(), Some(sequoia.time()), helper)
+                .map_err(op!())?;
+            v.verify_reader(input)
+                .map_err(op!())?;
             v.into_helper()
         } else {
-            let mut v = VerifierBuilder::from_reader(input)?
-                .with_policy(sequoia.policy(), Some(sequoia.time()), helper)?;
-            io::copy(&mut v, &mut output)?;
+            let mut v = VerifierBuilder::from_reader(input)
+                .map_err(op!())?
+                .with_policy(sequoia.policy(), Some(sequoia.time()), helper)
+                .map_err(op!())?;
+            io::copy(&mut v, &mut output)
+                .map_err(op!())?;
             v.into_helper()
         };
 
-        if helper.authenticated_signatures >= signatures {
+        if helper.report.authenticated {
             Ok(())
-        } else if helper.authenticated_signatures == 0 {
-            Err(anyhow::anyhow!("Verification failed: could not \
-                                 authenticate any signatures"))
         } else {
-            Err(anyhow::anyhow!("Verification failed: could not \
-                                 authenticate enough signatures"))
+            Err(Error::OperationalError(
+                error::OperationalError::Unauthenticated(
+                    error::Unauthenticated {
+                        need_signatures: signatures,
+                        authenticated_signatures:
+                            helper.report.authenticated_signatures,
+                    })))
         }
     }
 }
@@ -1041,18 +1331,14 @@ pub(crate) struct VerificationHelper<'c>
     /// Tracks the inner-most encryption container encountered.
     pub sym_algo: Option<SymmetricAlgorithm>,
 
-    // Tracks the signatures encountered.
-    authenticated_signatures: usize,
-    unauthenticated_signatures: usize,
-    uncheckable_signatures: usize,
-    bad_signatures: usize,
-    broken_keys: usize,
-    broken_signatures: usize,
+    /// Tracks the signatures encountered.
+    report: &'c mut output::Report,
 }
 
 impl<'c> VerificationHelper<'c> {
     pub fn new(sequoia: &'c Sequoia, signatures: usize,
-               designated_signers: Option<Vec<Cert>>)
+               designated_signers: Option<Vec<Cert>>,
+               report: &'c mut output::Report)
                -> Self
     {
         VerificationHelper {
@@ -1062,12 +1348,7 @@ impl<'c> VerificationHelper<'c> {
             trusted: HashSet::new(),
             sym_algo: None,
             stream: None,
-            authenticated_signatures: 0,
-            unauthenticated_signatures: 0,
-            uncheckable_signatures: 0,
-            broken_keys: 0,
-            bad_signatures: 0,
-            broken_signatures: 0,
+            report,
         }
     }
 
@@ -1077,8 +1358,16 @@ impl<'c> VerificationHelper<'c> {
     }
 }
 
-impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
-    fn get_certs(&mut self, ids: &[openpgp::KeyHandle]) -> Result<Vec<Cert>> {
+// We want the following functions to return an `Error`, but the
+// `VerificationHelper` trait defines the function signatures, and
+// says that they return an `anyhow::Error`.  We implement variants of
+// the functions that return our error type and then convert that to
+// an `anyhow::Error` in the actual trait implementation.  This flags
+// any use of `anyhow::Error`.
+impl VerificationHelper<'_> {
+    fn get_certs_(&mut self, ids: &[openpgp::KeyHandle])
+                  -> Result<Vec<Cert>, Error>
+    {
         let mut certs = BTreeMap::new();
 
         let have_designated_signers = if let Some(designated_signers)
@@ -1090,7 +1379,13 @@ impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
                         e.insert(c);
                     },
                     Entry::Occupied(mut e) => {
-                        let merged = e.get().clone().merge_public(c)?;
+                        // `Cert::merge_public` should only fail if
+                        // the two certificates are not the same
+                        // certificate.  As this should never happen,
+                        // we don't do any special error handling like
+                        // converting to a dedicated type.
+                        let merged = e.get().clone().merge_public(c)
+                            .map_err(op!())?;
                         e.insert(merged);
                     },
                 }
@@ -1127,13 +1422,26 @@ impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
                     for c in cert_store.lookup_by_cert_or_subkey(id)
                         .unwrap_or_default()
                     {
-                        let c = c.to_cert()?.clone();
+                        // XXX: If we fail to parse a certificate, we
+                        // completely abort processing even though a
+                        // different certificate may be able to
+                        // authenticate a certificate.  Is this really
+                        // what we want?
+                        let c = c.to_cert().map_err(op!())?
+                            .clone();
                         match certs.entry(c.fingerprint()) {
                             Entry::Vacant(e) => {
                                 e.insert(c);
                             },
                             Entry::Occupied(mut e) => {
-                                let merged = e.get().clone().merge_public(c)?;
+                                // `Cert::merge_public` should only
+                                // fail if the two certificates are
+                                // not the same certificate.  As this
+                                // should never happen, we don't do
+                                // any special error handling like
+                                // converting to a dedicated type.
+                                let merged = e.get().clone().merge_public(c)
+                                    .map_err(op!())?;
                                 e.insert(merged);
                             },
                         }
@@ -1145,8 +1453,8 @@ impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
         Ok(certs.into_values().collect())
     }
 
-    fn check(&mut self, structure: stream::MessageStructure)
-             -> Result<()>
+    fn check_(&mut self, structure: stream::MessageStructure)
+        -> Result<(), Error>
     {
         use output::message_layer::*;
 
@@ -1183,8 +1491,8 @@ impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
 
         let message_structure = output::MessageStructure { layers };
 
-        let authenticated
-            = self.authenticated_signatures >= self.signatures;
+        self.report.authenticated =
+            self.report.authenticated_signatures >= self.signatures;
 
         if let Some((stream, params)) = self.stream.as_ref() {
             use std::ops::DerefMut;
@@ -1193,30 +1501,35 @@ impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
             let stream = stream.deref_mut();
 
             stream.output(params,
-                          Output::MessageStructure(message_structure))?;
-
-            stream.output(
-                params,
-                Output::Report(output::Report {
-                    authenticated,
-                    authenticated_signatures: self.authenticated_signatures,
-                    unauthenticated_signatures: self.unauthenticated_signatures,
-                    uncheckable_signatures: self.uncheckable_signatures,
-                    bad_signatures: self.bad_signatures,
-                    broken_keys: self.broken_keys,
-                    broken_signatures: self.broken_signatures,
-                }))?;
+                          Output::MessageStructure(message_structure))
+                .map_err(|err| Error::StreamOutputError(err))?;
         }
 
-        if self.authenticated_signatures >= self.signatures {
+        if self.report.authenticated {
             Ok(())
-        } else if self.authenticated_signatures == 0 {
-            Err(anyhow::anyhow!("Verification failed: could not \
-                                 authenticate any signatures"))
         } else {
-            Err(anyhow::anyhow!("Verification failed: could not \
-                                 authenticate enough signatures"))
+            Err(Error::OperationalError(
+                error::OperationalError::Unauthenticated(
+                    error::Unauthenticated {
+                        need_signatures: self.signatures,
+                        authenticated_signatures:
+                            self.report.authenticated_signatures,
+                    })))
         }
+    }
+}
+
+impl<'c> stream::VerificationHelper for VerificationHelper<'c> {
+    fn get_certs(&mut self, ids: &[openpgp::KeyHandle])
+        -> Result<Vec<Cert>>
+    {
+        self.get_certs_(ids).map_err(|err| anyhow::Error::from(err))
+    }
+
+    fn check(&mut self, structure: stream::MessageStructure)
+             -> Result<()>
+    {
+        self.check_(structure).map_err(|err| anyhow::Error::from(err))
     }
 }
 
@@ -1232,7 +1545,7 @@ impl<'c> VerificationHelper<'c> {
             Err(VerificationError::MissingKey { sig, .. }) => {
                 t!("missing key");
 
-                self.uncheckable_signatures += 1;
+                self.report.uncheckable_signatures += 1;
                 return output::Signature {
                     status: output::SignatureStatus::MissingKey(MissingKey {
                         sig: sig.clone(),
@@ -1243,12 +1556,12 @@ impl<'c> VerificationHelper<'c> {
             Err(VerificationError::UnboundKey { sig, cert, error, .. }) => {
                 t!("unbound key: {}", error);
 
-                self.broken_keys += 1;
+                self.report.broken_keys += 1;
                 return output::Signature {
                     status: output::SignatureStatus::UnboundKey(UnboundKey {
                         sig: sig.clone(),
                         cert: cert.clone(),
-                        error,
+                        error: error.into(),
                     }),
                     info: Vec::new(),
                 };
@@ -1256,13 +1569,13 @@ impl<'c> VerificationHelper<'c> {
             Err(VerificationError::BadKey { sig, ka, error, .. }) => {
                 t!("bad key: {}", error);
 
-                self.broken_keys += 1;
+                self.report.broken_keys += 1;
                 return output::Signature {
                     status: output::SignatureStatus::BadKey(BadKey {
                         sig: sig.clone(),
                         cert: ka.cert().clone(),
                         key: ka.key().fingerprint(),
-                        error,
+                        error: error.into(),
                     }),
                     info: Vec::new(),
                 };
@@ -1270,13 +1583,13 @@ impl<'c> VerificationHelper<'c> {
             Err(VerificationError::BadSignature { sig, ka, error, .. }) => {
                 t!("bad signature: {}", error);
 
-                self.bad_signatures += 1;
+                self.report.bad_signatures += 1;
                 return output::Signature {
                     status: output::SignatureStatus::BadSignature(BadSignature {
                         sig: sig.clone(),
                         cert: ka.cert().clone(),
                         key: ka.key().fingerprint(),
-                        error,
+                        error: error.into(),
                     }),
                     info: Vec::new(),
                 };
@@ -1284,11 +1597,11 @@ impl<'c> VerificationHelper<'c> {
             Err(VerificationError::MalformedSignature { sig, error, .. }) => {
                 t!("malformed signature: {}", error);
 
-                self.broken_signatures += 1;
+                self.report.broken_signatures += 1;
                 return output::Signature {
                     status: output::SignatureStatus::MalformedSignature(MalformedSignature {
                         sig: sig.clone(),
-                        error
+                        error: error.into(),
                     }),
                     info: Vec::new(),
                 };
@@ -1296,7 +1609,7 @@ impl<'c> VerificationHelper<'c> {
             Err(VerificationError::UnknownSignature { sig, .. }) => {
                 t!("unknown signature: {}", sig.error());
 
-                self.bad_signatures += 1;
+                self.report.bad_signatures += 1;
                 return output::Signature {
                     status: output::SignatureStatus::UnknownSignature(UnknownSignature {
                         sig: sig.clone(),
@@ -1309,7 +1622,7 @@ impl<'c> VerificationHelper<'c> {
 
                 return output::Signature {
                     status: output::SignatureStatus::Unknown(Unknown {
-                        error: openpgp::Error::from(ve).into(),
+                        error: Arc::new(openpgp::Error::from(ve).into()),
                     }),
                     info: Vec::new(),
                 };
@@ -1388,7 +1701,7 @@ impl<'c> VerificationHelper<'c> {
         }
 
         let status = if authenticated {
-            self.authenticated_signatures += 1;
+            self.report.authenticated_signatures += 1;
             output::SignatureStatus::Verified(Verified {
                 sig: sig.clone(),
                 cert: ka.cert().clone(),
@@ -1397,7 +1710,7 @@ impl<'c> VerificationHelper<'c> {
                 wot,
             })
         } else {
-            self.unauthenticated_signatures += 1;
+            self.report.unauthenticated_signatures += 1;
             output::SignatureStatus::GoodChecksum(GoodChecksum {
                 sig: sig.clone(),
                 cert: ka.cert().clone(),
@@ -1411,5 +1724,457 @@ impl<'c> VerificationHelper<'c> {
             status,
             info,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use sequoia_openpgp as openpgp;
+    use openpgp::Packet;
+    use openpgp::PacketPile;
+
+    use crate::prompt::Cancel;
+
+    // Mirrors Report.
+    #[derive(Debug)]
+    struct R {
+        authenticated: bool,
+        authenticated_signatures: usize,
+        unauthenticated_signatures: usize,
+        uncheckable_signatures: usize,
+        bad_signatures: usize,
+        broken_keys: usize,
+        broken_signatures: usize,
+    }
+
+    #[allow(dead_code)]
+    impl R {
+        fn authenticated() -> Self {
+            R {
+                authenticated: true,
+                authenticated_signatures: 0,
+                unauthenticated_signatures: 0,
+                uncheckable_signatures: 0,
+                bad_signatures: 0,
+                broken_keys: 0,
+                broken_signatures: 0,
+            }
+        }
+
+        fn unauthenticated() -> Self {
+            R {
+                authenticated: false,
+                authenticated_signatures: 0,
+                unauthenticated_signatures: 0,
+                uncheckable_signatures: 0,
+                bad_signatures: 0,
+                broken_keys: 0,
+                broken_signatures: 0,
+            }
+        }
+
+        fn authenticated_signatures(mut self, value: usize) -> Self {
+            self.authenticated_signatures = value;
+            self
+        }
+
+        fn unauthenticated_signatures(mut self, value: usize) -> Self {
+            self.unauthenticated_signatures = value;
+            self
+        }
+
+        fn uncheckable_signatures(mut self, value: usize) -> Self {
+            self.uncheckable_signatures = value;
+            self
+        }
+
+        fn bad_signatures(mut self, value: usize) -> Self {
+            self.bad_signatures = value;
+            self
+        }
+
+        fn broken_keys(mut self, value: usize) -> Self {
+            self.broken_keys = value;
+            self
+        }
+
+        fn broken_signatures(mut self, value: usize) -> Self {
+            self.broken_signatures = value;
+            self
+        }
+    }
+
+    impl PartialEq<output::Report> for R {
+        fn eq(&self, other: &output::Report) -> bool {
+            let mut eq = true;
+            if self.authenticated != other.authenticated {
+                eprintln!("authenticated mismatch: {} vs {}",
+                          self.authenticated, other.authenticated);
+                eq = false;
+            }
+            if self.authenticated_signatures != other.authenticated_signatures {
+                eprintln!("authenticated_signatures mismatch: {} vs {}",
+                          self.authenticated_signatures, other.authenticated_signatures);
+                eq = false;
+            }
+            if self.unauthenticated_signatures != other.unauthenticated_signatures {
+                eprintln!("unauthenticated_signatures mismatch: {} vs {}",
+                          self.unauthenticated_signatures, other.unauthenticated_signatures);
+                eq = false;
+            }
+            if self.uncheckable_signatures != other.uncheckable_signatures {
+                eprintln!("uncheckable_signatures mismatch: {} vs {}",
+                          self.uncheckable_signatures, other.uncheckable_signatures);
+                eq = false;
+            }
+            if self.bad_signatures != other.bad_signatures {
+                eprintln!("bad_signatures mismatch: {} vs {}",
+                          self.bad_signatures, other.bad_signatures);
+                eq = false;
+            }
+            if self.broken_keys != other.broken_keys {
+                eprintln!("broken_keys mismatch: {} vs {}",
+                          self.broken_keys, other.broken_keys);
+                eq = false;
+            }
+            if self.broken_signatures != other.broken_signatures {
+                eprintln!("broken_signatures mismatch: {} vs {}",
+                          self.broken_signatures, other.broken_signatures);
+                eq = false;
+            }
+
+            eq
+        }
+    }
+
+    // It's possible to decrypt, but then fail, if there are no valid
+    // signatures.
+    fn check(_sequoia: &Sequoia,
+             output: &[Output],
+             expect_success: bool,
+             expect_report: R)
+    {
+        let mut saw_message_structure = false;
+        let mut saw_error = false;
+        let mut saw_report = false;
+
+        use Output::*;
+        for output in output.into_iter() {
+            match output {
+                ArgumentError(err) => {
+                    // No argument errors.
+                    eprintln!("  - argument error: {}", err);
+                    panic!("Argument error");
+                }
+                SystemError(err) => {
+                    eprintln!("  - system error: {}", err);
+                    // Currently system errors only happen at the
+                    // beginning (although this is not part of the API
+                    // contract).
+                    assert!(! saw_error);
+                    assert!(! saw_message_structure);
+                    assert!(! saw_report);
+                    saw_error = true;
+                }
+                OperationalError(err) => {
+                    eprintln!("  - operational error: {}", err);
+                    // An operational error can happen at any time.
+                    assert!(! saw_error);
+                    saw_error = true;
+                }
+                MessageStructure(structure) => {
+                    eprintln!("  - message structure: {:?}", structure);
+                    assert!(! saw_error);
+                    assert!(! saw_message_structure);
+                    assert!(! saw_report);
+
+                    saw_message_structure = true;
+                }
+                Report(report) => {
+                    eprintln!("  - report: {:?}", report);
+                    assert!(! saw_report);
+                    saw_report = true;
+
+                    assert_eq!(&expect_report, report);
+                }
+            }
+        }
+
+        assert!(saw_message_structure || saw_error);
+        assert!(saw_report);
+        assert_eq!(expect_success, ! saw_error);
+    }
+
+    #[test]
+    fn basics() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        // Generate a few certificates.  Import them into the
+        // certificate store and mark them as authenticated.
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        let bob = sq.key_generate()
+            .email("bob@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        const MESSAGE: &[u8] = b"message";
+
+        // Alice signs a message.
+        let mut alice_signed = Vec::new();
+        sq.sign()
+            .inline()
+            .add_signer(alice.clone())
+            .sign(
+                std::io::Cursor::new(MESSAGE),
+                &mut alice_signed,
+                crate::prompt::Cancel::new(),
+                ())
+            .expect("can sign");
+
+        // Alice and Bob sign a message.
+        let mut ab_signed = Vec::new();
+        sq.sign()
+            .inline()
+            .add_signer(alice.clone())
+            .add_signer(bob.clone())
+            .sign(
+                std::io::Cursor::new(MESSAGE),
+                &mut ab_signed,
+                crate::prompt::Cancel::new(),
+                ())
+            .expect("can sign");
+
+
+        eprintln!("Verify Alice's signature using the web of trust.");
+        let mut output = Vec::new();
+        sq.verify()
+            .inline_signature(
+                std::io::Cursor::new(&alice_signed),
+                std::io::empty(),
+                &mut output)
+            .expect("valid signature");
+
+        check(&sq, &output, true,
+              R::authenticated().authenticated_signatures(1));
+
+        eprintln!("Verify both signatures using the web of trust.");
+        let mut output = Vec::new();
+        sq.verify()
+            .inline_signature(
+                std::io::Cursor::new(&ab_signed),
+                std::io::empty(),
+                &mut output)
+            .expect("valid signature");
+
+        check(&sq, &output, true,
+              R::authenticated().authenticated_signatures(2));
+
+        eprintln!("Verify Alice's signature by designating her certificate.");
+        let mut output = Vec::new();
+        sq.verify()
+            .add_designated_signers(vec![ alice.clone() ])
+            .inline_signature(
+                std::io::Cursor::new(&alice_signed),
+                std::io::empty(),
+                &mut output)
+            .expect("valid signature");
+
+        check(&sq, &output, true,
+              R::authenticated().authenticated_signatures(1));
+
+        eprintln!("Fail to verify Alice's signature by designating Bob's certificate.");
+        let mut output = Vec::new();
+        sq.verify()
+            .add_designated_signers(vec![ bob.clone() ])
+            .inline_signature(
+                std::io::Cursor::new(&alice_signed),
+                std::io::empty(),
+                &mut output)
+            .expect_err("unauthenticated signature");
+
+        check(&sq, &output, false,
+              R::unauthenticated().uncheckable_signatures(1));
+
+        eprintln!("Verify Alice's signature by designating Bob's certificate, but not requiring any signatures.");
+        let mut output = Vec::new();
+        sq.verify()
+            .add_designated_signers(vec![ bob.clone() ])
+            .signatures(0)
+            .inline_signature(
+                std::io::Cursor::new(&alice_signed),
+                std::io::empty(),
+                &mut output)
+            .expect("authenticated signature");
+
+        check(&sq, &output, true,
+              R::authenticated().uncheckable_signatures(1));
+
+        eprintln!("Verify both signature by designating both certificate.");
+        let mut output = Vec::new();
+        sq.verify()
+            .add_designated_signers(vec![ alice.clone(), bob.clone() ])
+            .signatures(0)
+            .inline_signature(
+                std::io::Cursor::new(&ab_signed),
+                std::io::empty(),
+                &mut output)
+            .expect("authenticated signatures");
+
+        check(&sq, &output, true,
+              R::authenticated().authenticated_signatures(2));
+    }
+
+    #[test]
+    fn verify_detached() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        // Generate a few certificates.  Import them into the
+        // certificate store and mark them as authenticated.
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        const MESSAGE: &[u8] = b"message";
+
+        // Alice signs a message.
+        let mut alice_sig = Vec::new();
+        sq.sign()
+            .detached()
+            .add_signer(alice.clone())
+            .sign(
+                std::io::Cursor::new(MESSAGE),
+                &mut alice_sig,
+                crate::prompt::Cancel::new(),
+                ())
+            .expect("can sign");
+
+        // Double check that the signature is valid.
+        let mut output = Vec::new();
+        sq.verify()
+            .add_designated_signers(vec![ alice.clone() ])
+            .detached_signature(
+                std::io::Cursor::new(&MESSAGE),
+                std::io::Cursor::new(&alice_sig),
+                std::io::empty(),
+                &mut output)
+            .expect("valid signature");
+
+        check(&sq, &output, true,
+              R::authenticated()
+                  .authenticated_signatures(1));
+
+        // Reverse the arguments.
+        let mut output = Vec::new();
+        let result = sq.verify()
+            .add_designated_signers(vec![ alice.clone() ])
+            .detached_signature(
+                // Backwards...
+                std::io::Cursor::new(&alice_sig),
+                std::io::Cursor::new(&MESSAGE),
+                std::io::empty(),
+                &mut output);
+
+        assert!(matches!(
+            result,
+            Err(Error::OperationalError(
+                error::OperationalError::NotADetachedSignature(_)))));
+
+        check(&sq, &output, false,
+              R::unauthenticated());
+    }
+
+    #[test]
+    fn bad_signature() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        // Generate a few certificates.  Import them into the
+        // certificate store and mark them as authenticated.
+        let alice = sq.key_generate()
+            .email("alice@example.org")
+            .without_password()
+            .generate(Cancel::new(), None)
+            .expect("can generate a key")
+            .into_cert();
+
+        const MESSAGE: &[u8] = b"message";
+
+        // Alice signs a message.
+        let mut alice_sig = Vec::new();
+        sq.sign()
+            .detached()
+            .add_signer(alice.clone())
+            .sign(
+                std::io::Cursor::new(MESSAGE),
+                &mut alice_sig,
+                crate::prompt::Cancel::new(),
+                ())
+            .expect("can sign");
+
+        // Double check that the signature is valid.
+        let mut output = Vec::new();
+        sq.verify()
+            .add_designated_signers(vec![ alice.clone() ])
+            .detached_signature(
+                std::io::Cursor::new(&MESSAGE),
+                std::io::Cursor::new(&alice_sig),
+                std::io::empty(),
+                &mut output)
+            .expect("valid signature");
+
+        check(&sq, &output, true,
+              R::authenticated()
+                  .authenticated_signatures(1));
+
+        // Modify the signature by inserting a subpacket into the
+        // hashed subpacket area.  This will break the signature.
+        let pp = PacketPile::from_bytes(&alice_sig)
+            .expect("valid signature");
+        let Some(Packet::Signature(mut sig)) = pp.into_children().next() else {
+            panic!("Expected a signature");
+        };
+
+        use openpgp::packet::signature::subpacket::NotationData;
+        use openpgp::packet::signature::subpacket::Subpacket;
+        use openpgp::packet::signature::subpacket::SubpacketValue;
+        use openpgp::serialize::Serialize;
+
+        sig.hashed_area_mut()
+            .add(Subpacket::new(SubpacketValue::NotationData(NotationData::new("foo", b"bar", None)),
+                                false)
+                 .expect("can create subpacket"))
+            .expect("can modify signature");
+
+        let mut bad_signature = Vec::new();
+        Packet::from(sig).serialize(&mut bad_signature)
+            .expect("can serialize");
+
+        // If we try to verify the signature, we'll fail.
+        let mut output = Vec::new();
+        sq.verify()
+            .add_designated_signers(vec![ alice.clone() ])
+            .detached_signature(
+                std::io::Cursor::new(&MESSAGE),
+                std::io::Cursor::new(&bad_signature),
+                std::io::empty(),
+                &mut output)
+            .expect_err("bad signature");
+
+        check(&sq, &output, false,
+              R::unauthenticated()
+                  .authenticated_signatures(0)
+                  .bad_signatures(1));
     }
 }
