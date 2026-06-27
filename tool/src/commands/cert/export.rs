@@ -69,14 +69,18 @@ pub fn dispatch(sq: Sq, cmd: export::Command) -> Result<()> {
         // nothing, that is fine.
         exported_something = true;
     } else {
-        let (certs, errors)
-            = sq.resolve_certs(&cmd.certs, TrustThreshold::Full)?;
-        for error in errors.iter() {
-            print_error_chain(error);
-        }
-        if ! errors.is_empty() {
-            return Err(anyhow::anyhow!("Failed to resolve certificates"));
-        }
+        let certs = match sq.resolve_certs(&cmd.certs, TrustThreshold::Full) {
+            Ok((certs, errors)) => {
+                for error in errors.iter() {
+                    print_error_chain(error);
+                }
+                certs
+            },
+            Err(e) => {
+                print_error_chain(&e);
+                Vec::new()
+            }
+        };
 
         // If there multiple certificates, emit a single comment saying so,
         // otherwise emit all armored headers for the single cert.
