@@ -14,8 +14,8 @@
 //! #
 //! # let alice = sq.key_generate()
 //! #     .email("alice@example.org")
-//! #     .without_password()
-//! #     .generate(Cancel::new(), None)
+//! #         .without_password()
+//! #     .generate(Cancel::new())
 //! #     .expect("can generate a key")
 //! #     .into_cert();
 //! #
@@ -123,7 +123,7 @@
 //! # let alice = sq.key_generate()
 //! #     .email("alice@example.org")
 //! #     .without_password()
-//! #     .generate(Cancel::new(), None)
+//! #     .generate(Cancel::new())
 //! #     .expect("can generate a key")
 //! #     .into_cert();
 //! #
@@ -201,45 +201,8 @@ use crate::verify;
 
 const TRACE: bool = false;
 
-/// The trait for collecting output.
-pub trait Stream {
-    /// Output from [`decrypt`](Builder::decrypt) and
-    /// [`decrypt_unwrap`](Builder::decrypt_unwrap).
-    fn output(&mut self, params: &Params, output: Output) -> Result<()>;
-}
-
-impl<T> Stream for Box<T>
-where
-    T: Stream + ?Sized
-{
-    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
-        self.as_mut().output(params, output)
-    }
-}
-
-impl<T> Stream for &mut T
-where
-    T: Stream + ?Sized
-{
-    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
-        (*self).output(params, output)
-    }
-}
-
-/// Collects the output in the specified vector.
-impl Stream for &mut Vec<Output> {
-    fn output(&mut self, _params: &Params, output: Output) -> Result<()> {
-        self.push(output);
-        Ok(())
-    }
-}
-
-/// Discards the output.
-impl Stream for () {
-    fn output(&mut self, _params: &Params, _output: Output) -> Result<()> {
-        Ok(())
-    }
-}
+// Stream trait.
+stream!{}
 
 /// The decryption parameters.
 ///
@@ -1715,7 +1678,7 @@ mod tests {
         let cert = sq.key_generate()
             .email("alice@example.org")
             .without_password()
-            .generate(Cancel::new(), None)
+            .generate(Cancel::new())
             .expect("can generate a key")
             .into_cert();
 
@@ -1769,7 +1732,7 @@ mod tests {
         let alice = sq.key_generate()
             .email("alice@example.org")
             .without_password()
-            .generate(Cancel::new(), None)
+            .generate(Cancel::new())
             .expect("can generate a key")
             .into_cert();
 
@@ -1778,10 +1741,8 @@ mod tests {
         let bob = sq.key_generate()
             .email("bob@example.org")
             .without_password()
-            .generate(Cancel::new(),
-                      // Don't mark it as trusted by not importing it.
-                      Some((&mut std::io::sink(),
-                            &mut std::io::sink())))
+            .ephemeral()
+            .generate(Cancel::new())
             .expect("can generate a key")
             .into_cert();
 
@@ -1844,14 +1805,14 @@ mod tests {
         let alice = sq.key_generate()
             .email("alice@example.org")
             .without_password()
-            .generate(Cancel::new(), None)
+            .generate(Cancel::new())
             .expect("can generate a key")
             .into_cert();
 
         let bob = sq.key_generate()
             .email("bob@example.org")
             .without_password()
-            .generate(Cancel::new(), None)
+            .generate(Cancel::new())
             .expect("can generate a key")
             .into_cert();
 
@@ -1922,7 +1883,7 @@ mod tests {
         let alice = sq.key_generate()
             .email("alice@example.org")
             .without_password()
-            .generate(Cancel::new(), None)
+            .generate(Cancel::new())
             .expect("can generate a key")
             .into_cert();
 
@@ -2023,7 +1984,7 @@ mod tests {
         let alice = sq.key_generate()
             .email("alice@example.org")
             .without_password()
-            .generate(Cancel::new(), None)
+            .generate(Cancel::new())
             .expect("can generate a key")
             .into_cert();
 

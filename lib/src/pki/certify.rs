@@ -448,44 +448,8 @@ impl CertificationDiff {
     }
 }
 
-/// The trait for collecting output.
-pub trait Stream {
-    /// Output from [`pki_certify`](Builder::certify).
-    fn output(&mut self, params: &Params, output: Output) -> Result<()>;
-}
-
-impl<T> Stream for Box<T>
-where
-    T: Stream + ?Sized
-{
-    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
-        AsMut::as_mut(self).output(params, output)
-    }
-}
-
-impl<T> Stream for &mut T
-where
-    T: Stream + ?Sized
-{
-    fn output(&mut self, params: &Params, output: Output) -> Result<()> {
-        (*self).output(params, output)
-    }
-}
-
-/// Collects the output in the specified vector.
-impl Stream for &mut Vec<Output> {
-    fn output(&mut self, _params: &Params, output: Output) -> Result<()> {
-        self.push(output);
-        Ok(())
-    }
-}
-
-/// Discards the output.
-impl Stream for () {
-    fn output(&mut self, _params: &Params, _output: Output) -> Result<()> {
-        Ok(())
-    }
-}
+// Stream trait.
+stream!{}
 
 /// Data structures related to [`Error`].
 ///
@@ -2024,9 +1988,8 @@ Failed:              {:8}{:8}",
             .key_generate()
             .name("alice")
             .without_password()
-            .generate(
-                prompt::Cancel::new(),
-                Some((&mut alice_key, &mut alice_rev)))
+            .to_writer(&mut alice_key, &mut alice_rev)
+            .generate(prompt::Cancel::new())
             .expect("Can generate key")
             .into_cert();
         sequoia
@@ -2040,9 +2003,8 @@ Failed:              {:8}{:8}",
             .key_generate()
             .name("bob")
             .without_password()
-            .generate(
-                prompt::Cancel::new(),
-                Some((&mut bob_key, &mut bob_rev)))
+            .to_writer(&mut bob_key, &mut bob_rev)
+            .generate(prompt::Cancel::new())
             .expect("Can generate key")
             .into_cert();
         sequoia.key_import()
@@ -2056,9 +2018,8 @@ Failed:              {:8}{:8}",
             .key_generate()
             .name("carol")
             .without_password()
-            .generate(
-                prompt::Cancel::new(),
-                Some((&mut carol_key, &mut carol_rev)))
+            .to_writer(&mut carol_key, &mut carol_rev)
+            .generate(prompt::Cancel::new())
             .expect("Can generate key")
             .into_cert();
         let mut dave_key = Vec::new();
@@ -2067,9 +2028,8 @@ Failed:              {:8}{:8}",
             .key_generate()
             .name("dave")
             .without_password()
-            .generate(
-                prompt::Cancel::new(),
-                Some((&mut dave_key, &mut dave_rev)))
+            .to_writer(&mut dave_key, &mut dave_rev)
+            .generate(prompt::Cancel::new())
             .expect("Can generate key")
             .into_cert();
 
