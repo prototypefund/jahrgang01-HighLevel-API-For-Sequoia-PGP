@@ -62,22 +62,22 @@ impl Association {
 
 impl PartialOrd for Association {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match (self, other) {
-            (Association::Bound(a), Association::Bound(b)) =>
-                a.fingerprint().partial_cmp(&b.fingerprint()),
-            (Association::Bound(_), Association::Bare(_)) =>
-                Some(Ordering::Less),
-            (Association::Bare(_), Association::Bound(_)) =>
-                Some(Ordering::Greater),
-            (Association::Bare(a), Association::Bare(b)) =>
-                a.fingerprint().partial_cmp(&b.fingerprint()),
-        }
+        Some(self.cmp(other))
     }
 }
 
 impl Ord for Association {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.partial_cmp(other).expect("total")
+        match (self, other) {
+            (Association::Bound(a), Association::Bound(b)) =>
+                a.fingerprint().cmp(&b.fingerprint()),
+            (Association::Bound(_), Association::Bare(_)) =>
+                Ordering::Less,
+            (Association::Bare(_), Association::Bound(_)) =>
+                Ordering::Greater,
+            (Association::Bare(a), Association::Bare(b)) =>
+                a.fingerprint().cmp(&b.fingerprint()),
+        }
     }
 }
 
@@ -293,6 +293,10 @@ pub fn list(sq: Sq, mut cmd: cli::key::list::Command) -> Result<()> {
     //
     // We want to display the information later grouped by OpenPGP
     // certificate, and the key store doesn't provide that view.
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "the Ord impl for Association is not affected by its interior mutability"
+    )]
     let mut the_keys: BTreeMap<Association, BTreeMap<Fingerprint, KeyInfo>> =
         Default::default();
 

@@ -1,7 +1,7 @@
 [package]
 name = "sequoia-sq"
 description = "Command-line frontends for Sequoia"
-version = "1.3.1"
+version = "1.4.0"
 authors = [
     "Azul <azul@sequoia-pgp.org>",
     "Heiko Schaefer <heiko@schaefer.name>",
@@ -22,7 +22,7 @@ keywords = ["cryptography", "openpgp", "pgp", "encryption", "signing"]
 categories = ["cryptography", "authentication", "command-line-utilities"]
 license = "LGPL-2.0-or-later"
 edition = "2021"
-rust-version = "1.79"
+rust-version = "1.85"
 
 [badges]
 gitlab = { repository = "sequoia-pgp/sequoia-sq" }
@@ -31,7 +31,7 @@ maintenance = { status = "actively-developed" }
 [dependencies]
 aho-corasick = "1"
 buffered-reader = { version = "1.4", default-features = false, features = ["compression"] }
-dirs = "5"
+dirs = ">=5, <7"
 filetime = "0.2"
 fs_extra = "1"
 sequoia-directories = "0.1"
@@ -42,24 +42,25 @@ sequoia-policy-config = "0.8"
 anyhow = "1.0.18"
 chrono = "0.4.10"
 clap = { version = "4", features = ["derive", "env", "string", "wrap_help"] }
-clap_lex = { version = "0.7", default-features = false }
+clap_lex = { version = ">=0.7, <2", default-features = false }
 futures-util = "0.3"
-gethostname = { version = ">=0.4, <0.6" }
+gethostname = { version = ">=0.4, <2" }
 humantime = "2"
-indicatif = "0.17"
+libc = "0.2"
+indicatif = ">= 0.17, <0.19"
 once_cell = "1.17"
 reqwest = { version = ">=0.12, <0.13", features = ["hickory-dns", "stream"] }
 sequoia-cert-store = { version = "0.7", default-features = false }
 sequoia-ipc = { version = "0.36", default-features = false }
 sequoia-keystore = { version = "0.7" }
-sequoia-wot = { version = "0.14", default-features = false }
+sequoia-wot = { version = "0.15", default-features = false }
 tempfile = "3.1"
 thiserror = { version = ">=1, <3" }
 tokio = { version = "1.13.1" }
-toml_edit = { version = "0.22", default-features = false, features = ["display", "parse"] }
+toml_edit = { version = ">= 0.22, <0.26", default-features = false, features = ["display", "parse"] }
 regex = "1"
 rpassword = "7.0"
-rusqlite = ">=0.31, <0.33"
+rusqlite = ">=0.31, <0.41"
 serde = { version = "1.0.137", features = ["derive"] }
 terminal_size = ">=0.2.6, <0.5"
 termcolor = "1.2.0"
@@ -68,7 +69,7 @@ typenum = "1"
 
 # This is for subplot only.  If you don't enable the subplot feature,
 # feel free to patch it out.
-subplotlib = { version = ">=0.11, <0.13", optional = true }
+subplotlib = { version = ">=0.11, <0.14", optional = true }
 culpa = { version = "1", optional = true }
 
 [build-dependencies]
@@ -76,10 +77,10 @@ anyhow = "1.0.18"
 buffered-reader = { version = "1.4", default-features = false, features = ["compression"] }
 clap = { version = "4", features = ["derive", "env", "string", "wrap_help"] }
 clap_complete = "4"
-clap_lex = { version = "0.7", default-features = false }
+clap_lex = { version = ">=0.7, <2", default-features = false }
 chrono = "0.4.38"
-dirs = "5"
-roff = "0.2.1"
+dirs = ">=5, <7"
+roff = ">=0.2.1, <2"
 serde = { version = "1.0.137", features = ["derive"] }
 sequoia-directories = "0.1"
 sequoia-man = "0.3"
@@ -92,7 +93,7 @@ terminal_size = ">=0.2.6, <0.5"
 
 # This is for subplot only.  If you don't enable the subplot feature,
 # feel free to patch it out.
-subplot-build = { version = ">=0.11, <0.13", optional = true }
+subplot-build = { version = ">=0.11, <0.14", optional = true }
 
 [dev-dependencies]
 assert_cmd = "2"
@@ -120,16 +121,29 @@ crypto-botan = ["sequoia-openpgp/crypto-botan"]
 crypto-botan2 = ["sequoia-openpgp/crypto-botan2"]
 crypto-cng = ["sequoia-openpgp/crypto-cng"]
 crypto-rust = ["sequoia-openpgp/crypto-rust"]
+allow-experimental-crypto = ["sequoia-openpgp/allow-experimental-crypto"]
+allow-variable-time-crypto = ["sequoia-openpgp/allow-variable-time-crypto"]
 subplot = ["culpa", "subplot-build", "subplotlib"]
 
 [profile.release]
 debug = true
+
+[workspace.lints.clippy]
+# default clippy lint levels matching the common-ci environment:
+# https://gitlab.com/sequoia-pgp/common-ci/-/blob/main/templates/precheck.yml
+suspicious = { level = "deny", priority = -1 }
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }
 
 # The Rust Crypto crates are *very* slow when compiled without any
 # optimizations.  Turn on some optimizations.
 [profile.dev.package.aes]
 opt-level = 2
 [profile.dev.package.aes-gcm]
+opt-level = 2
+[profile.dev.package.argon2]
+opt-level = 2
+[profile.dev.package.blake2]
 opt-level = 2
 [profile.dev.package.block-padding]
 opt-level = 2
@@ -142,6 +156,8 @@ opt-level = 2
 [profile.dev.package.cipher]
 opt-level = 2
 [profile.dev.package.cfb-mode]
+opt-level = 2
+[profile.dev.package.cx448]
 opt-level = 2
 [profile.dev.package.des]
 opt-level = 2
@@ -161,9 +177,19 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.idea]
 opt-level = 2
+[profile.dev.package.keccak]
+opt-level = 2
 [profile.dev.package.md-5]
 opt-level = 2
+[profile.dev.package.ml-dsa]
+opt-level = 2
+[profile.dev.package.ml-kem]
+opt-level = 2
 [profile.dev.package.num-bigint-dig]
+opt-level = 2
+[profile.dev.package.num-integer]
+opt-level = 2
+[profile.dev.package.ocb3]
 opt-level = 2
 [profile.dev.package.p256]
 opt-level = 2
@@ -176,6 +202,10 @@ opt-level = 2
 [profile.dev.package.rsa]
 opt-level = 2
 [profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.sha3]
+opt-level = 2
+[profile.dev.package.slh-dsa]
 opt-level = 2
 [profile.dev.package.twofish]
 opt-level = 2

@@ -1,9 +1,16 @@
-/// Common file handling support.
+//! Common file handling support.
 
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::io::Seek;
+use std::io::Write;
 use std::{
-    io::{self, Write, stdout},
+    fs, io::{self, stdout},
     path::{Path, PathBuf},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 
 use anyhow::{Context, Result};
 
@@ -14,6 +21,8 @@ use sequoia_openpgp::{
     armor,
     serialize::stream::{Armorer, Message},
 };
+
+use openpgp::crypto::mem::Protected;
 
 use crate::{
     cli::types::FileOrStdout,
@@ -91,10 +100,31 @@ impl FileOrStdout {
         if let Some(path) = self.path() {
             if !path.exists() || sq.overwrite {
                 Ok(Box::new(
-                    PartFileWriter::create(path)
+                    PartFileWriter::create_with_restricted_permissions(
+                        path, self.is_for_secrets())
                         .context("Failed to create output file")?,
                 ))
             } else {
+                // If path points to a special file (char device,
+                // block device, fifo, socket) use it, even if
+                // `overwrite` is `false`.
+                #[cfg(unix)]
+                if let Ok(p) = fs::metadata(path) {
+                    if p.file_type().is_char_device()
+                        || p.file_type().is_block_device()
+                        || p.file_type().is_fifo()
+                        || p.file_type().is_socket()
+                    {
+                        return Ok(Box::new(
+                            PartFileWriter::create_with_restricted_permissions(
+                                path, self.is_for_secrets())
+                                .with_context(|| {
+                                    format!("Failed to open special file {}",
+                                            path.display())
+                                })?,
+                        ))
+                    }
+                }
                 Err(anyhow::anyhow!(
                     "File {} exists, use \"sq --overwrite ...\" to overwrite",
                     path.display(),
@@ -115,9 +145,12 @@ impl FileOrStdout {
 /// Second, we guarantee not to overwrite the file until the operation
 /// is finished.  Therefore, it is safe to use the same file as input
 /// and output.
-struct PartFileWriter {
+pub struct PartFileWriter {
     path: PathBuf,
     sink: Option<NamedTempFile>,
+    // If true, copy the temporary file instead of renaming it.
+    copy: bool,
+    restricted_permissions: bool,
 }
 
 impl io::Write for PartFileWriter {
@@ -147,6 +180,20 @@ impl PartFileWriter {
     /// [`PartFileWriter::persist`] is called or the object is
     /// dropped.
     pub fn create<P: AsRef<Path>>(path: P) -> Result<PartFileWriter> {
+        Self::create_with_restricted_permissions(path, false)
+    }
+
+    /// Opens a file for writing.
+    ///
+    /// The file will be created under a different name in the target
+    /// directory, and will only be renamed to `path` once
+    /// [`PartFileWriter::persist`] is called or the object is
+    /// dropped. If `restricted` is set to true, the Unix permissions
+    /// will be limited to the user before applying a umask.
+    pub fn create_with_restricted_permissions<P: AsRef<Path>>(
+        path: P, restricted: bool)
+        -> Result<PartFileWriter>
+    {
         let path = path.as_ref().to_path_buf();
         let parent = path.parent()
             .ok_or(anyhow::anyhow!("cannot write to the root"))?;
@@ -155,30 +202,49 @@ impl PartFileWriter {
 
         let mut sink = tempfile::Builder::new();
 
-        // By default, temporary files are 0x600 on Unix.  But, we
-        // rather want created files to respect umask.
-        platform! {
-            unix => {
-                use std::os::unix::fs::PermissionsExt;
-                let all_read_write =
-                    std::fs::Permissions::from_mode(0o666);
-
-                // The permissions will be masked by the user's umask.
-                sink.permissions(all_read_write);
-            },
-            windows => {
-                // We cannot do the same on Windows.
-            },
+        // By default, temporary files are 0o600 on Unix. If
+        // restricted is not true, we want newly created files to
+        // respect umask fully.
+        if ! restricted {
+            platform! {
+                unix => {
+                    use std::os::unix::fs::PermissionsExt;
+                    // The permissions will be masked by the user's umask.
+                    sink.permissions(std::fs::Permissions::from_mode(0o666));
+                },
+                windows => {
+                    // We cannot do the same on Windows.
+                },
+            }
         }
 
-        let sink = sink
+        // Try to create tempfile in parent, if that fails use the
+        // default OS location (mostly /tmp).
+        let mut copy = false;
+        let sink = match sink
             .prefix(file_name)
             .suffix(".part")
-            .tempfile_in(parent)?;
+            .tempfile_in(parent) {
+                Ok(s) => s,
+                Err(_) => {
+                    // It seems that we have limited possibilities in
+                    // `parent`, choose the default location for temp
+                    // files and use copy for persisting as it is less
+                    // invasive.  This also catches the case where we
+                    // crossed filesystem boundaries.
+                    copy = true;
+                    sink
+                        .prefix(file_name)
+                        .suffix(".part")
+                        .tempfile()?
+                },
+            };
 
         Ok(PartFileWriter {
             path,
             sink: Some(sink),
+            copy,
+            restricted_permissions: restricted,
         })
     }
 
@@ -189,10 +255,84 @@ impl PartFileWriter {
             anyhow::anyhow!("file already persisted")))
     }
 
+    const DEFAULT_BUF_SIZE: usize = 64 * 1024;
+
     /// Persists the file under its final name.
-    pub fn persist(&mut self) -> Result<()> {
-        if let Some(file) = self.sink.take() {
-            file.persist(&self.path)?;
+    pub fn persist(&mut self) -> io::Result<()> {
+        if let Some(mut file) = self.sink.take() {
+            if self.copy {
+                file.rewind()?;
+
+                let mut open_options = OpenOptions::new();
+                open_options.create(true)
+                    .write(true)
+                    .truncate(true);
+
+                platform! {
+                    unix => {
+                        use std::os::unix::fs::FileTypeExt;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        use std::os::unix::fs::PermissionsExt;
+
+                        let mut modify_permissions = true;
+                        let meta_result = std::fs::metadata(&self.path);
+                        if let Ok(meta) = &meta_result {
+                            let ft = meta.file_type();
+                            // Don't modify permissions on special files as
+                            // they (usually) are not owned by a non-privileged
+                            // user and their permissions should stay the same.
+                            if ft.is_char_device()
+                                || ft.is_block_device()
+                                || ft.is_fifo()
+                                || ft.is_socket()
+                            {
+                                modify_permissions = false;
+                            }
+                        }
+
+                        if modify_permissions && self.restricted_permissions {
+                            // If output is an existing regular file, forbid
+                            // group/other access if restricted is true.
+                            if let Ok(meta) = &meta_result {
+                                if meta.file_type().is_file() {
+                                    std::fs::set_permissions(
+                                        &self.path,
+                                        PermissionsExt::from_mode(0o600))?;
+                                }
+                            }
+
+                            // Overwrite default permissions for newly created
+                            // files.
+                            open_options.mode(0o600);
+                        }
+                        open_options.custom_flags(libc::O_NOFOLLOW);
+                    },
+                    windows => {
+                        use std::fs::OpenOptions;
+                        use std::os::windows::prelude::*;
+
+                        // Do not allow others to read or modify this
+                        // file while we have it open for writing.
+                        open_options.share_mode(0);
+                    },
+                }
+
+                let mut target = open_options.open(&self.path)?;
+
+                // We use read()/write() instead of std::io::copy so
+                // that we can zero the internal buffer.
+                let mut buffer: Protected = [0; Self::DEFAULT_BUF_SIZE].into();
+
+                while let Ok(len) = file.read(buffer.as_mut()) {
+                    if len == 0 {
+                        break;
+                    }
+                    target.write_all(&buffer[0..len])?;
+                }
+                target.flush()?;
+            } else {
+                file.persist(&self.path)?;
+            }
         }
         Ok(())
     }
