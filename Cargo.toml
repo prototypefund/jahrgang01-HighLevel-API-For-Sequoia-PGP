@@ -100,3 +100,11 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.x25519-dalek]
 opt-level = 2
+
+[patch.crates-io]
+# sequoia-openpgp = { path = "/home/us/neal/work/pep/sequoia/openpgp" }
+# sequoia-ipc = { path = "/home/us/neal/work/pep/sequoia/ipc" }
+# buffered-reader = { path = "/home/us/neal/work/pep/sequoia/buffered-reader" }
+sequoia-openpgp = { git = "https://gitlab.com/sequoia-pgp/sequoia.git", branch = "neal/disable-external-server" }
+sequoia-ipc = { git = "https://gitlab.com/sequoia-pgp/sequoia.git", branch = "neal/disable-external-server" }
+buffered-reader = { git = "https://gitlab.com/sequoia-pgp/sequoia.git", branch = "neal/disable-external-server" }
