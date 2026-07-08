@@ -870,12 +870,21 @@ impl Sq {
     /// and time are already set.  The arguments in `pre` are added at
     /// the beginning of the command line.
     pub fn command_args(&self, pre: &[&str]) -> Command {
-        let mut cmd = if let Some(p) = env::var_os("SEQUOIA_TEST_BIN") {
-            Command::new(p)
+        let bin = if let Some(p) = env::var_os("SEQUOIA_TEST_BIN") {
+            PathBuf::from(p)
         } else {
-            Command::cargo_bin("sq")
-                .expect("can run sq")
+            assert_cmd::cargo::cargo_bin("sq")
         };
+
+        let backend = openpgp::crypto::backend();
+        let mut cmd = if backend.starts_with("OpenSSL") {
+            let mut cmd = Command::new("/usr/bin/valgrind");
+            cmd.arg(bin);
+            cmd
+        } else {
+            Command::new(bin)
+        };
+
         cmd.current_dir(&self.working_dir);
         cmd.env("RUST_BACKTRACE", "1");
         cmd.env("RUST_LOG", "trace");
