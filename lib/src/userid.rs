@@ -1,5 +1,5 @@
 use sequoia_openpgp as openpgp;
-use openpgp::packet::UserID;
+pub use openpgp::packet::UserID;
 
 /// A canonical user ID.
 #[derive(thiserror::Error, Debug)]
