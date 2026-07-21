@@ -202,6 +202,7 @@ impl<'sequoia> Builder<'sequoia>
     pub fn add<'a, P>(&self,
                       cert: &Cert,
                       prompt: P,
+                      subkey_prompt: P,
                       output: Option<&mut dyn std::io::Write>)
         -> Result<()>
     where
@@ -256,7 +257,7 @@ impl<'sequoia> Builder<'sequoia>
                                 .sequoia(sequoia)
                                 .build();
 
-                            let password = match prompt.prompt(
+                            let password = match subkey_prompt.prompt(
                                 &mut context, &mut checker)?
                             {
                                 prompt::Response::Password(password) => Some(password),
