@@ -71,7 +71,7 @@ impl import::Stream for Stream<'_> {
                 emit_cert(&mut self.output, self.sq, &merged)?;
 
                 match &artifact {
-                    Artifact::Cert(cert) => {
+                    ImportedArtifact::Cert(cert) => {
                         wwriteln!(stream = &mut self.output,
                                   initial_indent = "   - ", "imported");
 
@@ -89,16 +89,16 @@ impl import::Stream for Stream<'_> {
                             cmd.done();
                         }
                     }
-                    Artifact::Revocation(_sig) => {
+                    ImportedArtifact::Revocation(_sig) => {
                         wwriteln!(stream = &mut self.output,
                                   initial_indent = "   - ",
                                   "imported revocation certificate");
                     }
-                    Artifact::Autocrypt(_ac) => {
+                    ImportedArtifact::Autocrypt(_ac) => {
                         wwriteln!(stream = &mut self.output,
                                   initial_indent = "   - ", "imported");
                     }
-                    Artifact::AutocryptGossip(_ac) => {
+                    ImportedArtifact::AutocryptGossip(_ac) => {
                         wwriteln!(stream = &mut self.output,
                                   initial_indent = "   - ", "imported");
                     }
@@ -112,7 +112,7 @@ impl import::Stream for Stream<'_> {
                 }
 
                 // XXX: We should always separate records with a new line.
-                if ! matches!(artifact, Artifact::Revocation(_sig)) {
+                if ! matches!(artifact, ImportedArtifact::Revocation(_sig)) {
                     wwriteln!(stream = &mut self.output);
                 }
             }

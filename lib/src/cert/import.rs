@@ -455,7 +455,7 @@ pub mod output {
     /// Used by [`Imported`].
     #[non_exhaustive]
     #[derive(Debug)]
-    pub enum Artifact {
+    pub enum ImportedArtifact {
         /// Information about a certificate.
         Cert(openpgp::Cert),
 
@@ -469,23 +469,23 @@ pub mod output {
         AutocryptGossip(AutocryptGossip),
     }
 
-    impl Artifact {
+    impl ImportedArtifact {
         /// If the artifact contains a `Cert`, returns it.
         ///
         /// This returns the certificate that is being merged into the
         /// certificate store.
         pub fn cert(&self) -> Option<&openpgp::Cert> {
             match self {
-                Artifact::Cert(cert) => Some(cert),
-                Artifact::Revocation(_rev) => None,
-                Artifact::Autocrypt(ac) => Some(&ac.sender),
-                Artifact::AutocryptGossip(ac) => Some(&ac.gossip),
+                ImportedArtifact::Cert(cert) => Some(cert),
+                ImportedArtifact::Revocation(_rev) => None,
+                ImportedArtifact::Autocrypt(ac) => Some(&ac.sender),
+                ImportedArtifact::AutocryptGossip(ac) => Some(&ac.gossip),
             }
         }
 
         /// If this artifact is a revocation certificate, returns it.
         pub fn revocation(&self) -> Option<&Signature> {
-            if let Artifact::Revocation(rev) = self {
+            if let ImportedArtifact::Revocation(rev) = self {
                 Some(&rev.rev)
             } else {
                 None
@@ -498,7 +498,7 @@ pub mod output {
     #[derive(Debug)]
     pub struct Imported {
         /// We imported the artifact.
-        pub artifact: Artifact,
+        pub artifact: ImportedArtifact,
 
         /// The resulting certificate.
         ///
@@ -609,13 +609,13 @@ impl<'sequoia> Params<'sequoia> {
     /// Returns the pre-loaded secret keys.
     ///
     /// See [`Builder::secret_keys`].
-    pub fn secret_keys(&self) -> &[Cert] {
-        &self.secret_keys[..]
+    pub fn secret_keys(&self) -> impl Iterator<Item=&Cert> {
+        self.secret_keys.iter()
     }
 
     /// Returns the pre-loaded session keys.
-    pub fn session_keys(&self) -> &[SessionKey] {
-        &self.session_keys[..]
+    pub fn session_keys(&self) -> impl Iterator<Item=&SessionKey> {
+        self.session_keys.iter()
     }
 }
 
@@ -672,8 +672,10 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
     ///
     /// Note: even if the autocrypt message can't be decrypted, any
     /// certificate found in the Autocrypt header is still imported.
-    pub fn secret_keys(mut self, secret_keys: Vec<Cert>) -> Self {
-        self.params.secret_keys = secret_keys;
+    pub fn secret_keys(mut self, secret_keys: impl Iterator<Item=Cert>)
+        -> Self
+    {
+        self.params.secret_keys = secret_keys.collect();
 
         self
     }
@@ -691,8 +693,10 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
     ///
     /// Note: even if the autocrypt message can't be decrypted, any
     /// certificate found in the Autocrypt header is still imported.
-    pub fn session_keys(mut self, session_keys: Vec<SessionKey>) -> Self {
-        self.params.session_keys = session_keys;
+    pub fn session_keys(mut self, session_keys: impl Iterator<Item=SessionKey>)
+        -> Self
+    {
+        self.params.session_keys = session_keys.collect();
 
         self
     }
@@ -816,7 +820,7 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
     fn import_and_report<'a>(params: &Params,
                              params_once: &mut ParamsOnce,
                              cert: openpgp::Cert,
-                             artifact: output::Artifact,
+                             artifact: output::ImportedArtifact,
                              provenance: Vec<Arc<Cert>>,
                              stats: &mut ImportStats)
         -> Result<bool, Error>
@@ -991,7 +995,7 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
             let imported = Self::import_and_report(
                 params, params_once,
                 cert.clone(),
-                output::Artifact::Cert(cert),
+                output::ImportedArtifact::Cert(cert),
                 Vec::new(), // No provenance.
                 &mut *stats)?;
 
@@ -1213,7 +1217,7 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                                             }))))
                         })?.0;
 
-                    let artifact = output::Artifact::Revocation(
+                    let artifact = output::ImportedArtifact::Revocation(
                         output::Revocation {
                             rev: sig,
                         });
@@ -1473,7 +1477,7 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                     Self::import_and_report(
                         params, params_once,
                         cert,
-                        output::Artifact::Autocrypt(
+                        output::ImportedArtifact::Autocrypt(
                             output::Autocrypt {
                                 sender,
                                 sender_attributes: attributes,
@@ -1583,7 +1587,7 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                     Self::import_and_report(
                         params, params_once,
                         cert.clone(),
-                        output::Artifact::AutocryptGossip(
+                        output::ImportedArtifact::AutocryptGossip(
                             output::AutocryptGossip {
                                 sender: Arc::clone(&sender_attributes.0),
                                 sender_attributes:
