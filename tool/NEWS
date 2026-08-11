@@ -34,6 +34,10 @@
      signing-capable key, so a signing subkey would only be used if the
      primary key were unusable.  Using this is discouraged; see `sq key
      generate --help`.  `--primary-cannot-sign` spells out the default.
+   - `sq key rotate --primary-can-sign` does the same when rotating a
+     certificate, and is discouraged for the same reason.  Note that
+     the default is unchanged: without the argument, a signing-capable
+     primary key's signing capability is still moved to a subkey.
 ** Notable fixes
    - `sq download` no longer freezes if some of the passed URLs return a
      '404 - not found' error when trying to fetch them.
