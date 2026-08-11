@@ -48,6 +48,7 @@ subkeys, and the binding signatures to the reference time.
     ),
     after_help = GENERATE_EXAMPLES,
 )]
+#[clap(group(ArgGroup::new("cap-primary-sign").args(&["primary_can_sign", "primary_cannot_sign"])))]
 #[clap(group(ArgGroup::new("cap-sign").args(&["can_sign", "cannot_sign"])))]
 #[clap(group(ArgGroup::new("cap-authenticate").args(&["can_authenticate", "cannot_authenticate"])))]
 #[clap(group(ArgGroup::new("cap-encrypt").args(&["can_encrypt", "cannot_encrypt"])))]
@@ -224,6 +225,29 @@ any surrounding whitespace like a trailing newline.",
 
     #[command(flatten)]
     pub expiration: ExpirationArg,
+
+    #[clap(
+        long = "primary-can-sign",
+        requires = "cannot_sign",
+        conflicts_with = "can_sign",
+        help = "Mark the primary key as signing-capable (discouraged)",
+        long_help = "\
+Mark the primary key as signing-capable (discouraged)
+
+Using this is discouraged: best practice is to use a signing subkey \
+(the default) so that you don't have to revoke the whole certificate \
+if the signing key is compromised.
+
+This requires `--cannot-sign`, because `sq` signs with a certificate's \
+first usable signing-capable key, which is the primary key.",
+    )]
+    pub primary_can_sign: bool,
+
+    #[clap(
+        long = "primary-cannot-sign",
+        help = "Don't mark the primary key as signing-capable (default)",
+    )]
+    pub primary_cannot_sign: bool,
 
     #[clap(
         long = "can-sign",
