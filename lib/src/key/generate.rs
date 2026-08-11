@@ -238,6 +238,7 @@ pub struct Params<'sequoia> {
     password_policy: PasswordPolicy,
     expiration: Expiration,
     own_key: bool,
+    primary_can_sign: bool,
     can_sign: bool,
     can_authenticate: bool,
     can_encrypt: Option<EncryptPurpose>,
@@ -307,6 +308,15 @@ impl<'sequoia> Params<'sequoia> {
     /// marked as a fully trusted introducer.
     pub fn own_key(&self) -> bool {
         self.own_key
+    }
+
+    /// Whether the primary key is signing-capable.
+    ///
+    /// The primary key is always certification-capable.  This
+    /// additionally marks it as signing-capable, which shadows any
+    /// signing subkey; see [`Builder::primary_can_sign`].
+    pub fn primary_can_sign(&self) -> bool {
+        self.primary_can_sign
     }
 
     /// Whether to create a signing subkey.
@@ -441,6 +451,7 @@ impl<'sequoia, 'writer> Builder<'sequoia, 'writer>
                 expiration: Expiration::from_duration(
                     DEFAULT_KEY_VALIDITY_DURATION),
                 own_key: true,
+                primary_can_sign: false,
                 can_sign: true,
                 can_authenticate: true,
                 can_encrypt: Some(EncryptPurpose::Universal),
@@ -602,6 +613,33 @@ impl<'sequoia, 'writer> Builder<'sequoia, 'writer>
         self
     }
 
+    /// Sets whether the primary key is signing-capable.
+    ///
+    /// The primary key is always certification-capable.  This
+    /// additionally marks it as signing-capable, which allows it to
+    /// create data signatures.
+    ///
+    /// Prefer a signing subkey, which [`Builder::can_sign`] creates by
+    /// default.  Signing with the primary key means the secret key
+    /// material that certifies the user IDs is also used online, where
+    /// it is far more exposed, and recovering from a compromise then
+    /// means revoking the whole certificate instead of one subkey.
+    ///
+    /// Note that a signing-capable primary key shadows any signing
+    /// subkey: [`Sequoia::get_signing_keys`] uses a certificate's first
+    /// *usable* signing-capable key, and that is the primary key unless
+    /// it is expired, revoked, or its secret is unavailable.  Combining
+    /// this with [`Builder::can_sign`] therefore creates a signing
+    /// subkey that is only used as a fallback.  `sq key generate`
+    /// rejects that combination; this API allows it, but callers should
+    /// have a reason for it.
+    ///
+    /// [`Sequoia::get_signing_keys`]: crate::Sequoia::get_signing_keys
+    pub fn primary_can_sign(mut self, primary_can_sign: bool) -> Self {
+        self.params.primary_can_sign = primary_can_sign;
+        self
+    }
+
     /// Sets whether to create a signing subkey.
     pub fn can_sign(mut self, can_sign: bool) -> Self {
         self.params.can_sign = can_sign;
@@ -733,6 +771,7 @@ impl<'sequoia, 'writer> Builder<'sequoia, 'writer>
                 password_policy,
                 expiration,
                 own_key,
+                primary_can_sign,
                 can_sign,
                 can_authenticate,
                 can_encrypt,
@@ -847,9 +886,12 @@ impl<'sequoia, 'writer> Builder<'sequoia, 'writer>
             builder = builder.set_signing_algorithm(algo);
         }
 
-        // Primary key capabilities.
+        // Primary key capabilities.  The primary key always certifies;
+        // it signs data as well if the caller asked for that.
         builder = builder.set_primary_key_flags(
-            key_flags_template.clone().set_certification());
+            key_flags_template.clone()
+                .set_certification()
+                .set_signing_to(primary_can_sign));
 
         // Signing Capability
         if can_sign {
