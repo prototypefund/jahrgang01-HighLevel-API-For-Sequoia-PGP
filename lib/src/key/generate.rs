@@ -91,7 +91,6 @@ use crate::prompt::check::CheckNewPassword;
 use crate::prompt;
 use crate::types::EncryptPurpose;
 use crate::types::PartFileWriter;
-use crate::types::import_stats::ImportStats;
 use crate::types::import_stats;
 use crate::userid::UserIDLint;
 use crate::userid::lint_email;
@@ -1015,11 +1014,17 @@ impl<'sequoia, 'writer> Builder<'sequoia, 'writer>
                         .map_err(op!())?;
                 }
 
-                let mut stats = ImportStats::default();
-                let result = sequoia.key_import()
-                    .import_key(cert.clone(), &mut stats)
+                let outcome = sequoia.key_import()
+                    .import_key(cert.clone())
                     .map_err(op!())?;
-                key_import_status = Some(result.key_import_status);
+
+                key_import_status = Some(
+                    outcome
+                        .imported
+                        .into_iter()
+                        .next()
+                        .expect("imported key")
+                        .key_import_status);
 
                 // Now certify the user IDs, and if this is our own
                 // key, mark it as trusted introducer.
