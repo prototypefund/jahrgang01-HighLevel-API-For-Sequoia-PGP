@@ -1,9 +1,21 @@
-//! Functionality for importing certificates.
+//! Import certificates and revocation certificates.
+//!
+//! The certificates can be imported from a keyring or from an email's
+//! autocrypt headers.  Importing bare revocation certificates is also
+//! supported, if the corresponding certificate is already available
+//! in the certificate store or in one of the supplied keyrings.
+//! [`Builder::import`] auto-detects the file's type.
+//! [`Builder::import_keyring`], [`Builder::import_revocation`], and
+//! [`Builder::import_autocrypt`] each handle a specific file type.
+//!
+//! If an imported certificate includes secret key material, the
+//! secret key material is silently dropped.  To import secret key
+//! material, use [`Sequoia::key_import`].
 //!
 //! # Examples
 //!
-//! Import some certificates, a revocation certificate, or
-//! certificates from an email with autocrypt headers:
+//! Import certificates from a keyring, a bare revocation certificate,
+//! or certificates from an email with autocrypt headers:
 //!
 //! ```
 //! # use sequoia::openpgp;
@@ -26,12 +38,12 @@
 //! #
 //! # let mut input = std::io::Cursor::new(&input[..]);
 //! #
-//! // The prompt is used to ask for a password when decrypting an
+//! // The prompt is used to ask for a password to decrypt an
 //! // Autocrypt message.  Here we suppress the prompt.
 //! let prompt = Cancel::new();
 //!
 //! if let Err(err) = sq.cert_import().import(input, prompt) {
-//!     eprintln!("Failed to import at least one certificate: {}", err);
+//!     eprintln!("Failed to import the file: {}", err);
 //! }
 //! # Ok(()) }
 //! ```
@@ -73,12 +85,15 @@
 //! impl import::Stream for Stream {
 //!     fn output(&mut self,
 //!               _params: &import::Params,
-//!               output: import::Output)
+//!               output: Output)
 //!         -> sequoia::Result<()>
 //!     {
 //!         match output {
 //!             Output::Imported(Imported { merged, .. }) => {
 //!                 eprintln!("Imported {}", merged.fingerprint());
+//!             }
+//!             Output::ImportingFailed(err) => {
+//!                 eprintln!("Failed to import: {}", err);
 //!             }
 //!             Output::Report(Report { stats, ..}) => {
 //!                 eprintln!("New {}, updated: {}, unchanged: {}, errors: {}",
@@ -97,7 +112,7 @@
 //!     }
 //! }
 //!
-//! // The prompt is used to ask for a password when decrypting an
+//! // The prompt is used to ask for a password to decrypt an
 //! // Autocrypt message.  Here we suppress the prompt.
 //! let prompt = Cancel::new();
 //!
@@ -124,7 +139,6 @@ use openpgp::Cert;
 use openpgp::KeyHandle;
 use openpgp::KeyID;
 use openpgp::Packet;
-use openpgp::Result;
 use openpgp::cert::raw::RawCert;
 use openpgp::cert::raw::RawCertParser;
 use openpgp::packet::Signature;
@@ -141,7 +155,9 @@ use cert_store::StoreUpdate;
 
 use sequoia_autocrypt as autocrypt;
 
+use crate::Result;
 use crate::Sequoia;
+use crate::SystemError;
 use crate::decrypt;
 use crate::prompt;
 use crate::provenance::certify_downloads;
@@ -150,6 +166,246 @@ use crate::types::import_stats::ImportStats;
 
 // Stream trait.
 stream!{}
+
+/// Data structures related to [`Error`].
+///
+/// The errors are divided into categories, and the categories contain
+/// more precise errors.  In this way, if you match on a category, and
+/// a new error is added you can still react.
+pub mod error {
+    use super::*;
+
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    pub enum ArgumentError {
+        #[error(transparent)]
+        Other(Arc<anyhow::Error>),
+    }
+
+    /// We failed to parse the input.
+    ///
+    /// Note: If we were unable to parse an individual artifact, then
+    /// we emit [`ImportError::BrokenArtifact`].
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Parse error")]
+    pub struct ParseError {
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    /// Information about a broken certificate.
+    ///
+    /// If `cert` is `None`, then we expected a certificate and found
+    /// junk.  If `cert` is `Some`, we were able to parse some bytes
+    /// into something that resembles a certificate, but the
+    /// certificate is corrupted.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Parsing certificate {}{}",
+            if .cert.is_some() {
+                " "
+            } else {
+                ""
+            },
+            if let Some(cert) = .cert.as_ref() {
+                Cow::Owned(cert.fingerprint().to_string())
+            } else {
+                Cow::Borrowed("")
+            })]
+    pub struct BrokenCert {
+        pub cert: Option<RawCert<'static>>,
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    /// Information about a broken revocation certificate.
+    ///
+    /// We were able to parse some bytes into an OpenPGP packet, but
+    /// upon closer inspection, the certificate is broken.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Parsing revocation certificate")]
+    pub struct BrokenRevocation {
+        pub packet: Packet,
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    /// Information about an email that does not contain an autocrypt
+    /// header.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Parsing autocrypt message")]
+    pub struct BrokenAutocrypt {
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    /// An artifact is broken.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error(transparent)]
+    pub enum BrokenArtifact {
+        /// The certificate is broken.
+        BrokenCert(BrokenCert),
+
+        /// The packet is not a revocation certificate.
+        BrokenRevocation(BrokenRevocation),
+
+        /// The email does not contain autocrypt headers.
+        BrokenAutocrypt(BrokenAutocrypt),
+    }
+
+
+    /// Email does not contain any Autocrypt headers.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Email does not contain any Autocrypt headers")]
+    pub struct NoAutocryptHeader {
+    }
+
+    /// An error occurred while importing the certificate into the
+    /// certificate store.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Importing {}", cert.fingerprint())]
+    pub struct CertImportError {
+        pub cert: Cert,
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Importing revocation certificate{}",
+            if let Some(issuer) = rev.get_issuers().into_iter().next() {
+                Cow::Owned(format!(
+                    " for {}",
+                    issuer))
+            } else {
+                Cow::Borrowed("")
+            })]
+    pub struct RevocationImportError {
+        pub rev: Signature,
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Importing autocrypt message")]
+    pub struct AutocryptImportError {
+        /// The sender.
+        pub sender: Arc<openpgp::Cert>,
+        /// The autocrypt header's attributes.
+        pub sender_attributes: Arc<Vec<autocrypt::Attribute>>,
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error("Importing autocrypt gossip")]
+    pub struct AutocryptGossipImportError {
+        #[source]
+        pub error: Arc<anyhow::Error>,
+    }
+
+    /// We tried to import an otherwise valid artifact into the
+    /// certificate store, but failed.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error(transparent)]
+    pub enum ImportingError {
+        CertImportError(CertImportError),
+        RevocationImportError(RevocationImportError),
+        AutocryptImportError(AutocryptImportError),
+        AutocryptGossipImportError(AutocryptGossipImportError),
+    }
+
+    /// We failed to import something.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    #[error(transparent)]
+    pub enum ImportError {
+        /// We failed to parse the input.
+        ///
+        /// Note: If we were unable to parse an individual artifact,
+        /// then we emit [`ImportError::BrokenArtifact`].
+        ParseError(ParseError),
+
+        /// An artifact is broken.
+        BrokenArtifact(BrokenArtifact),
+
+        /// No autocrypt header.
+        ///
+        /// The input appears to be an email, but it does not contain
+        /// an autocrypt header.
+        NoAutocryptHeader(NoAutocryptHeader),
+
+        /// We tried to import an otherwise valid artifact into the
+        /// certificate store, but failed.
+        ImportingError(ImportingError),
+    }
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[non_exhaustive]
+    #[derive(thiserror::Error, Debug, Clone)]
+    pub enum OperationalError {
+        #[error(transparent)]
+        ImportError(ImportError),
+
+        #[error(transparent)]
+        Other(Arc<anyhow::Error>),
+    }
+}
+
+/// Errors related to generating a searching the network for certificates.
+///
+/// Errors are divided into categories and each category contains more
+/// precise errors.
+#[non_exhaustive]
+#[derive(thiserror::Error, Debug)]
+#[error(transparent)]
+pub enum Error {
+    /// An error related to the arguments.
+    ///
+    /// Argument errors are fatal and cause processing to abort.
+    ArgumentError(#[from] error::ArgumentError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    #[error(transparent)]
+    SystemError(#[from] SystemError),
+
+    /// An operational error that prevents processing from continuing.
+    ///
+    /// Operational errors are fatal and cause processing to abort.
+    ///
+    /// Operational errors are related to the operation.  An example
+    /// of an operational error is that the operation needs to create
+    /// a signature, but the secret key material is not available.
+    #[error(transparent)]
+    OperationalError(#[from] error::OperationalError),
+
+    /// If [`Stream::output`] returns an error, it is propagated here.
+    StreamOutputError(anyhow::Error),
+}
 
 /// Data structures related to [`Output`].
 pub mod output {
@@ -197,7 +453,7 @@ pub mod output {
 
     /// A certificate, revocation, autocrypt, or an error.
     ///
-    /// Used by [`Imported`] and [`ImportingFailed`].
+    /// Used by [`Imported`].
     #[non_exhaustive]
     #[derive(Debug)]
     pub enum Artifact {
@@ -256,153 +512,6 @@ pub mod output {
         pub recorded_provenance: Vec<Arc<openpgp::Cert>>,
     }
 
-    /// We can't import anything, because we don't have a
-    /// certificate store.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub struct NoCertStore {
-    }
-
-    /// We didn't find any artifacts.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub struct NoData {
-    }
-
-    /// An error occurred parsing the low-level repsentation of the
-    /// artifact.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub struct ParseError {
-    }
-
-    /// Information about a broken certificate.
-    ///
-    /// We were able to parse some bytes into something that resembles
-    /// a certificate, but upon closer inspection, the certificate is
-    /// broken.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub struct BrokenCert {
-        pub cert: RawCert<'static>,
-    }
-
-    /// Information about a broken revocation certificate.
-    ///
-    /// We were able to parse some bytes into an OpenPGP packet, but
-    /// upon closer inspection, the certificate is broken.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub struct BrokenRevocation {
-        pub packet: Packet,
-    }
-
-    /// Information about an email that does not contain an autocrypt
-    /// header.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub struct BrokenAutocrypt {
-    }
-
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub enum BrokenArtifact {
-        /// The certificate is broken.
-        BrokenCert(BrokenCert),
-
-        /// The packet is not a revocation certificate.
-        BrokenRevocation(BrokenRevocation),
-
-        /// The email does not contain autocrypt headers.
-        BrokenAutocrypt(BrokenAutocrypt),
-    }
-
-    /// Information about the breakage.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub enum Breakage {
-        /// We can't import anything, because we don't have a
-        /// certificate store.
-        NoCertStore(NoCertStore),
-
-        /// We didn't find any artifacts, or we failed to parse the
-        /// file.
-        NoData(NoData),
-
-        /// We failed to parse an artifact.
-        ///
-        /// Note: if we completely failed to parse the file, we emit
-        /// [`Breakage::NoData`].
-        ParseError(ParseError),
-
-        /// An artifact is broken.
-        BrokenArtifact(BrokenArtifact),
-
-        /// We tried to import an otherwise valid artifact into the
-        /// certificate store, but failed.
-        ImportError(Artifact),
-    }
-
-    /// We failed to import something.
-    #[non_exhaustive]
-    #[derive(thiserror::Error, Debug)]
-    #[error("{}: {}",
-            match .breakage {
-                Breakage::NoCertStore(_) =>
-                    Cow::Borrowed("Certificate store not available"),
-                Breakage::NoData(_) =>
-                    Cow::Borrowed("Input is empty"),
-                Breakage::ParseError(_) =>
-                    Cow::Borrowed("Parse error"),
-                Breakage::BrokenArtifact(artifact) => {
-                    match artifact {
-                        BrokenArtifact::BrokenCert(cert) => {
-                            Cow::Owned(format!(
-                                "Parsing certificate {}",
-                                cert.cert.fingerprint()))
-                        }
-                        BrokenArtifact::BrokenRevocation(_) => {
-                            Cow::Borrowed("Parsing revocation certificate")
-                        }
-                        BrokenArtifact::BrokenAutocrypt(_) => {
-                            Cow::Borrowed("Parsing autocrypt message")
-                        }
-                    }
-                }
-                Breakage::ImportError(artifact) => {
-                    match artifact {
-                        Artifact::Cert(cert) => {
-                            Cow::Owned(format!(
-                                "Importing {}", cert.fingerprint()))
-                        }
-                        Artifact::Revocation(rev) => {
-                            if let Some(issuer) = rev.rev.get_issuers().into_iter().next() {
-                                Cow::Owned(format!(
-                                    "Importing revocation certificate for {}",
-                                    issuer))
-                            } else {
-                                Cow::Borrowed(
-                                    "Importing revocation certificate")
-                            }
-                        }
-                        Artifact::Autocrypt(_) => {
-                            Cow::Borrowed("Importing autocrypt message")
-                        }
-                        Artifact::AutocryptGossip(_) => {
-                            Cow::Borrowed("Importing autocrypt gossip")
-                        }
-                    }
-                }
-            },
-            .error)]
-    pub struct ImportingFailed {
-        /// The thing that we tried to import.
-        pub breakage: Breakage,
-
-        /// The related error.
-        pub error: anyhow::Error,
-    }
-
     /// Decryption status.
     ///
     /// This is only emitted when processing an autocrypt message.
@@ -420,9 +529,26 @@ pub mod output {
         pub decrypted: bool,
     }
 
+    /// The type of artifact that we imported (or tried to import).
+    #[non_exhaustive]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ArtifactType {
+        Keyring,
+        Certs,
+        Revocation,
+        Autocrypt,
+    }
+
+    /// A report about the operation.
+    ///
+    /// Emitted at the end.
+    ///
+    /// This is always emitted whether anything is imported or not.
     #[non_exhaustive]
     #[derive(Debug)]
     pub struct Report {
+        pub artifact_type: ArtifactType,
+
         /// Statistics.
         pub stats: ImportStats,
     }
@@ -433,12 +559,39 @@ pub mod output {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Output {
+    /// An operational error occurred.
+    ///
+    /// This may be because the operation requires the certificate
+    /// store, but it is disabled.
+    ///
+    /// This error is unrecoverable, and the rest of the operation
+    /// will be aborted.
+    OperationalError(error::OperationalError),
+
+    /// A system error that prevents processing from continuing.
+    ///
+    /// System errors are fatal and cause processing to abort.
+    ///
+    /// System errors are related to the system.  An example of a
+    /// system error is that a key store is not available, but is
+    /// needed to complete the operation.
+    SystemError(SystemError),
+
+    /// Errors related to incorrectly calling the function.
+    ///
+    /// This error is unrecoverable, and the rest of the operation
+    /// will be aborted.
+    ArgumentError(error::ArgumentError),
+
     /// Emitted after the artifact being imported was successfully
     /// imported to the store.
     Imported(output::Imported),
 
     /// Emitted when something can't be imported to the store.
-    ImportingFailed(output::ImportingFailed),
+    ///
+    /// This is not considered an operational error, as processing is
+    /// not aborted.
+    ImportingFailed(error::ImportError),
 
     /// Emitted after attempting to decrypt an autocrypt message.
     ///
@@ -452,6 +605,11 @@ pub enum Output {
     /// usually ignore this.
     DecryptedAutocrypt(output::DecryptedAutocrypt),
 
+    /// A report about the operation.
+    ///
+    /// Emitted at the end.
+    ///
+    /// This is always emitted whether anything is imported or not.
     Report(output::Report),
 }
 
@@ -564,14 +722,16 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
 
     /// Import certificates or revocation certificates.
     ///
-    /// This auto-detects if `input` contains an OpenPGP keyring, a
-    /// bare revocation certificate, or an email, and calls
-    /// [`Builder::import_certs`], [`Builder::import_revocation`], or
+    /// This function detects if `input` contains an OpenPGP keyring,
+    /// a bare revocation certificate, or an email, and calls
+    /// [`Builder::import_keyring`], [`Builder::import_revocation`], or
     /// [`Builder::import_autocrypt`], as appropriate.
+    ///
+    /// See those functions for a description of the return value.
     pub fn import<'a, P>(self,
                          input: impl std::io::Read + Send + Sync + 'a,
                          prompt: P)
-        -> Result<()>
+        -> Result<(), Error>
     where
         P: prompt::Prompt + 'a,
     {
@@ -626,25 +786,31 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
 
         let input = Box::new(input) as Box<dyn BufferedReader<Cookie> + 'a>;
         let prompt = Box::new(prompt) as Box<dyn prompt::Prompt + 'a>;
-        let result = match typ {
+        let (artifact_type, result) = match typ {
             Type::Keyring => {
-                Self::import_certs_(&params, &mut params_once, input, &mut stats)
+                (output::ArtifactType::Keyring,
+                 Self::import_keyring_(
+                     &params, &mut params_once, input, &mut stats))
             }
             Type::Signature => {
-                Self::import_revocation_(
-                    &params, &mut params_once, input, &mut stats)
+                (output::ArtifactType::Revocation,
+                 Self::import_revocation_(
+                     &params, &mut params_once, input, &mut stats))
             }
             Type::Other => {
-                Self::import_autocrypt_(
-                    &params, &mut params_once, input, &mut stats, prompt)
+                (output::ArtifactType::Autocrypt,
+                 Self::import_autocrypt_(
+                     &params, &mut params_once, input, &mut stats, prompt))
             }
         };
 
         params_once.stream.output(
             &params,
             Output::Report(output::Report {
+                artifact_type,
                 stats,
-            }))?;
+            }))
+            .map_err(|err| Error::StreamOutputError(err))?;
 
         result
     }
@@ -652,31 +818,28 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
     /// Report that importing something failed.
     fn report_failure<'a>(params: &Params,
                           params_once: &mut ParamsOnce,
-                          breakage: output::Breakage,
-                          error: anyhow::Error,
+                          err: error::ImportError,
                           stats: &mut ImportStats)
-                          -> Result<()>
+                          -> Result<(), Error>
     {
         let ParamsOnce {
             stream,
         } = params_once;
 
-        match breakage {
-            output::Breakage::NoCertStore(_) => (),
-            output::Breakage::NoData(_) => (),
-            output::Breakage::ParseError(_)
-                | output::Breakage::BrokenArtifact(_)
-                | output::Breakage::ImportError(_) =>
+        match err {
+            error::ImportError::BrokenArtifact(_)
+                | error::ImportError::ImportingError(_) =>
             {
                 stats.certs.inc_errors();
-            }
+            },
+            _ => (),
         }
         stream.output(
             params,
-            Output::ImportingFailed(output::ImportingFailed {
-                breakage,
-                error,
-            }))
+            Output::ImportingFailed(err))
+            .map_err(|err| Error::StreamOutputError(err))?;
+
+        Ok(())
     }
 
     /// Imports the certs and reports on the individual certs.
@@ -686,7 +849,7 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                              artifact: output::Artifact,
                              provenance: Vec<Arc<Cert>>,
                              stats: &mut ImportStats)
-        -> Result<bool>
+        -> Result<bool, Error>
     {
         let Params {
             sequoia,
@@ -700,17 +863,11 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
         let cert_store = match sequoia.cert_store_or_else() {
             Ok(cert_store) => cert_store,
             Err(err) => {
-                // XXX: Make a shallow copy, because anyhow::Error
-                // doesn't implement clone.
-                let err_ = anyhow::anyhow!(err.to_string());
-                Self::report_failure(
-                    params, params_once,
-                    output::Breakage::NoCertStore(
-                        output::NoCertStore {
-                        }),
-                    err.into(),
-                    &mut *stats)?;
-                return Err(err_);
+                stream.output(
+                    params,
+                    Output::SystemError(err.clone()))
+                    .map_err(|err| Error::StreamOutputError(err))?;
+                return Err(Error::SystemError(err));
             }
         };
 
@@ -719,8 +876,16 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
             Err(err) => {
                 Self::report_failure(
                     params, params_once,
-                    output::Breakage::ImportError(artifact),
-                    err,
+                    error::ImportError::ImportingError(
+                        error::ImportingError::CertImportError(
+                            error::CertImportError {
+                                // Extract the cert that we just
+                                // wrapped.
+                                cert: Arc::unwrap_or_clone(cert)
+                                    .into_cert()
+                                    .expect("have a cert"),
+                                error: err.into(),
+                            })),
                     &mut *stats)?;
 
                 Ok(false)
@@ -738,29 +903,43 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                             .iter()
                             .map(|ca| Arc::clone(&ca))
                             .collect(),
-                    }))?;
+                    }))
+                    .map_err(|err| Error::StreamOutputError(err))?;
 
                 Ok(true)
             }
         }
     }
 
-    /// Imports certificates encoded as OpenPGP keyring.
+    /// Imports certificates from an OpenPGP keyring.
+    ///
+    /// This function imports certificates from an OpenPGP keyring.  A
+    /// keyring consists of zero or more certificates.  It may be
+    /// binary encoded or encoded using ASCII armor.
+    ///
+    /// This function returns an error if the certificate store is
+    /// disabled.
     ///
     /// This function returns an error if the input is not an OpenPGP
-    /// keyring.  If the OpenPGP keyring contains recoverable errors,
-    /// these are reported using [`Output::ImportingFailed`], but
-    /// parsing is not aborted.
+    /// keyring.  (Note: an empty file is consider a valid keyring.)
     ///
-    /// This function returns an error if the input is not an OpenPGP
-    /// keyring, if there was an issue importing one or more
-    /// certificates, or if the input contains no certificates.  In
-    /// other words, if five certificates are imported and there is a
-    /// problem with one certificate, this function conservatively
-    /// returns an error.  Depending on the context, the error may not
-    /// be fatal, and showing a warning may be sufficient.
-    pub fn import_certs<'a>(self, source: impl std::io::Read + Send + Sync + 'a)
-        -> Result<()>
+    /// Recoverable errors, such as failing to import a certificate
+    /// into the certificate store, or a certificate being corrupted,
+    /// do not cause this function to return an error.  These errors
+    /// are reported using [`Output::ImportingFailed`].  Parsing is
+    /// not aborted.  An example of a recoverable error is a keyring
+    /// that contains two valid certificates and a corrupted
+    /// certificate.  Unless the corrupted certificate is at the start
+    /// of the file and is so corrupted that the input is not
+    /// recognizable as a keyring, this function will not return an
+    /// error; it will import the other two certificates, and emit
+    /// [`Output::ImportingFailed`] for the corrupted certificate.
+    ///
+    /// This function does not return an error if the keyring is
+    /// empty.
+    pub fn import_keyring<'a>(self,
+                              source: impl std::io::Read + Send + Sync + 'a)
+        -> Result<(), Error>
     {
         let Builder {
             params,
@@ -776,39 +955,54 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
 
         let mut stats = ImportStats::default();
 
-        let result = Self::import_certs_(
+        let result = Self::import_keyring_(
             &params, &mut params_once, source, &mut stats);
 
         params_once.stream.output(
             &params,
             Output::Report(output::Report {
+                artifact_type: output::ArtifactType::Keyring,
                 stats,
-            }))?;
+            }))
+            .map_err(|err| Error::StreamOutputError(err))?;
 
         result
     }
 
     /// Imports certs encoded as OpenPGP keyring.
-    fn import_certs_<'a>(params: &Params,
-                         params_once: &mut ParamsOnce,
-                         source: Box<dyn BufferedReader<Cookie> + 'a>,
-                         stats: &mut ImportStats)
-                         -> Result<()>
+    fn import_keyring_<'a>(params: &Params,
+                           params_once: &mut ParamsOnce,
+                           source: Box<dyn BufferedReader<Cookie> + 'a>,
+                           stats: &mut ImportStats)
+        -> Result<(), Error>
     {
-        let raw_certs = RawCertParser::from_buffered_reader(source)?;
+        let raw_certs = match RawCertParser::from_buffered_reader(source) {
+            Ok(raw_certs) => raw_certs,
+            Err(err) => {
+                let err = error::ImportError::ParseError(
+                    error::ParseError {
+                        error: err.into(),
+                    });
 
-        let mut ok = 0;
-        let mut errors = 0;
+                Self::report_failure(
+                    params, params_once, err.clone(), stats)?;
+
+                return Err(Error::OperationalError(
+                    error::OperationalError::ImportError(err)));
+            }
+        };
+
         for raw_cert in raw_certs {
             let cert = match raw_cert {
                 Err(err) => {
-                    errors += 1;
                     Self::report_failure(
                         params, params_once,
-                        output::Breakage::ParseError(
-                            output::ParseError {
-                            }),
-                        err,
+                        error::ImportError::BrokenArtifact(
+                            error::BrokenArtifact::BrokenCert(
+                                error::BrokenCert {
+                                    cert: None,
+                                    error: err.into(),
+                                })),
                         stats)?;
                     continue;
                 }
@@ -817,17 +1011,16 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                     match lc.to_cert().cloned() {
                         Ok(cert) => cert,
                         Err(err) => {
-                            errors += 1;
                             Self::report_failure(
                                 params, params_once,
-                                output::Breakage::BrokenArtifact(
-                                    output::BrokenArtifact::BrokenCert(
-                                        output::BrokenCert {
-                                            cert: lc.into_raw_cert()
+                                error::ImportError::BrokenArtifact(
+                                    error::BrokenArtifact::BrokenCert(
+                                        error::BrokenCert {
+                                            cert: Some(lc.into_raw_cert()
                                                 .expect("have a rawcert")
-                                                .into_owned(),
+                                                .into_owned()),
+                                            error: err.into(),
                                         })),
-                                err,
                                 &mut *stats)?;
                             continue;
                         }
@@ -835,33 +1028,55 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                 }
             };
 
-            let imported = Self::import_and_report(
+            Self::import_and_report(
                 params, params_once,
                 cert.clone(),
                 output::Artifact::Cert(cert),
                 Vec::new(), // No provenance.
                 &mut *stats)?;
-
-            if imported {
-                ok += 1;
-            } else {
-                errors += 1;
-            }
         }
 
-        match errors {
-            0 => {
-                if ok > 0 {
-                    Ok(())
-                } else {
-                    // This likely wasn't a keyring.
-                    Err(anyhow::anyhow!("No certificates found"))
-                }
-            }
-            1 => Err(anyhow::anyhow!("Error importing a certificate")),
-            _ => Err(anyhow::anyhow!("Error importing {} certificates",
-                                     errors)),
+        Ok(())
+    }
+
+    /// Imports the certificates.
+    ///
+    /// This function returns an error if the certificate store is
+    /// disabled.
+    ///
+    /// Recoverable errors, such as failing to import a certificate
+    /// into the certificate store, do not cause this function to
+    /// return an error.  These errors are reported using
+    /// [`Output::ImportingFailed`].  Parsing is not aborted.
+    pub fn import_certs<I>(self, certs: I) -> Result<(), Error>
+    where
+        I: IntoIterator<Item=Cert>,
+    {
+        let Builder {
+            params,
+            mut params_once,
+        } = self;
+
+        let mut stats = ImportStats::default();
+
+        for cert in certs.into_iter() {
+            Self::import_and_report(
+                &params, &mut params_once,
+                cert.clone(),
+                output::Artifact::Cert(cert),
+                Vec::new(), // No provenance.
+                &mut stats)?;
         }
+
+        params_once.stream.output(
+            &params,
+            Output::Report(output::Report {
+                artifact_type: output::ArtifactType::Certs,
+                stats,
+            }))
+            .map_err(|err| Error::StreamOutputError(err))?;
+
+        Ok(())
     }
 
     /// Imports a bare revocation certificate.
@@ -874,14 +1089,17 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
     /// in which case the certificate is also imported into the
     /// certificate store).
     ///
-    /// This function returns an error if the input does not contain
-    /// exactly one revocation certificate.  Note: if the input
-    /// contains multiple ASCII-armored blocks, only the first one is
-    /// considered.
+    /// This function emits [`error::ImportError`] and returns an
+    /// error if the input does not contain exactly one valid
+    /// revocation certificate.  This function also returns an error
+    /// if the revoked certificate is not available.
+    ///
+    /// Note: if the input contains multiple ASCII-armored blocks,
+    /// only the first one is considered.
     pub fn import_revocation(
         self,
         source: impl std::io::Read + Send + Sync)
-        -> Result<()>
+        -> Result<(), Error>
     {
         let Builder {
             params,
@@ -903,50 +1121,51 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
         params_once.stream.output(
             &params,
             Output::Report(output::Report {
+                artifact_type: output::ArtifactType::Revocation,
                 stats,
-            }))?;
+            }))
+            .map_err(|err| Error::StreamOutputError(err))?;
 
         result
     }
 
-    /// Import a bare revocation certificate.
+    /// Imports a bare revocation certificate.
     fn import_revocation_<'a>(
         params: &Params,
         params_once: &mut ParamsOnce,
         source: Box<dyn BufferedReader<Cookie> + 'a>,
         stats: &mut ImportStats)
-        -> Result<()>
+        -> Result<(), Error>
     {
         let ppr = match PacketParser::from_buffered_reader(source) {
             Err(err) => {
-                // anyhow doesn't implement clone; make a shallow
-                // copy.
-                let err_ = anyhow::anyhow!(err.to_string());
+                let err = error::ImportError::ParseError(
+                    error::ParseError {
+                        error: err.into(),
+                    });
+
                 Self::report_failure(
                     params, params_once,
-                    output::Breakage::NoData(
-                        output::NoData {
-                        }),
-                    err,
-                    &mut *stats)?;
-                return Err(err_);
+                    err.clone(), &mut *stats)?;
+
+                return Err(Error::OperationalError(
+                    error::OperationalError::ImportError(err)));
             }
             Ok(ppr) => ppr,
         };
         let sig = if let PacketParserResult::Some(pp) = ppr {
             let (packet, next_ppr) = match pp.next() {
                 Err(err) => {
-                    // anyhow doesn't implement clone; make a shallow
-                    // copy.
-                    let err_ = anyhow::anyhow!(err.to_string());
-                    Self::report_failure(
-                        params, params_once,
-                        output::Breakage::NoData(
-                            output::NoData {
-                            }),
-                        err,
-                        &mut *stats)?;
-                    return Err(err_);
+                    let err = error::ImportError::ParseError(
+                        error::ParseError {
+                            error: err.into(),
+                        });
+
+                    Self::report_failure(params, params_once,
+                                         err.clone().into(), &mut *stats)?;
+
+                    return Err(Error::OperationalError(
+                        error::OperationalError::ImportError(err)));
                 }
                 Ok(ppr) => ppr,
             };
@@ -954,70 +1173,70 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
             let sig = if let Packet::Signature(sig) = packet {
                 sig
             } else {
-                let tag = packet.tag();
+                let err = error::ImportError::BrokenArtifact(
+                    error::BrokenArtifact::BrokenRevocation(
+                        error::BrokenRevocation {
+                            packet: packet.clone(),
+                            error: Arc::new(anyhow::anyhow!(
+                                "Not a revocation certificate: got a {}",
+                                packet.tag())),
+                        }));
+
                 Self::report_failure(
-                    params, params_once,
-                    output::Breakage::BrokenArtifact(
-                        output::BrokenArtifact::BrokenRevocation(
-                            output::BrokenRevocation {
-                                packet: packet.clone(),
-                            })),
-                    anyhow::anyhow!(
-                        "Not a revocation certificate: got a {}",
-                        tag),
-                    &mut *stats)?;
-                return Err(anyhow::anyhow!(
-                    "Not a revocation certificate: got a {}",
-                    tag));
+                    params, params_once, err.clone(), &mut *stats)?;
+
+                return Err(Error::OperationalError(
+                    error::OperationalError::ImportError(err)));
             };
 
             if let PacketParserResult::Some(_) = next_ppr {
+                let err = error::ImportError::BrokenArtifact(
+                    error::BrokenArtifact::BrokenRevocation(
+                        error::BrokenRevocation {
+                            packet: sig.clone().into(),
+                            error: Arc::new(anyhow::anyhow!(
+                                "Not a revocation certificate: \
+                                 got more than one packet")),
+                        }));
+
                 Self::report_failure(
-                    params, params_once,
-                    output::Breakage::BrokenArtifact(
-                        output::BrokenArtifact::BrokenRevocation(
-                            output::BrokenRevocation {
-                                packet: sig.clone().into(),
-                            })),
-                    anyhow::anyhow!(
-                        "Not a revocation certificate: \
-                         got more than one packet"),
-                    &mut *stats)?;
-                return Err(anyhow::anyhow!(
-                    "Not a revocation certificate: \
-                     got more than one packet"));
+                    params, params_once, err.clone(), &mut *stats)?;
+
+                return Err(Error::OperationalError(
+                    error::OperationalError::ImportError(err)));
             }
 
             sig
         } else {
+            let err = error::ImportError::ParseError(
+                error::ParseError {
+                    error: Arc::new(anyhow::anyhow!(
+                        "Unnexpected end of file")),
+                });
+
             Self::report_failure(
-                params, params_once,
-                output::Breakage::NoData(
-                    output::NoData {
-                    }),
-                anyhow::anyhow!(
-                    "Unnexpected end of file"),
-                &mut *stats)?;
-            return Err(anyhow::anyhow!(
-                "Unexpected end of file"));
+                params, params_once, err.clone(), &mut *stats)?;
+
+            return Err(Error::OperationalError(
+                error::OperationalError::ImportError(err)));
         };
 
         if sig.typ() != SignatureType::KeyRevocation {
             let typ = sig.typ();
+            let err = error::ImportError::BrokenArtifact(
+                error::BrokenArtifact::BrokenRevocation(
+                    error::BrokenRevocation {
+                        packet: sig.into(),
+                        error: Arc::new(anyhow::anyhow!(
+                            "Not a revocation certificate: got a {} signature",
+                            typ)),
+                    }));
+
             Self::report_failure(
-                params, params_once,
-                output::Breakage::BrokenArtifact(
-                    output::BrokenArtifact::BrokenRevocation(
-                        output::BrokenRevocation {
-                            packet: sig.into()
-                        })),
-                anyhow::anyhow!(
-                    "Not a revocation certificate: got a {} signature",
-                    typ),
-                &mut *stats)?;
-            return Err(anyhow::anyhow!(
-                "Not a revocation certificate: got a {} signature",
-                typ));
+                params, params_once, err.clone(), &mut *stats)?;
+
+            return Err(Error::OperationalError(
+                error::OperationalError::ImportError(err)));
         }
 
         let issuers = sig.get_issuers();
@@ -1040,7 +1259,18 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                     cert.primary_key().key(),
                     cert.primary_key().key())
                 {
-                    let cert = cert.insert_packets(sig.clone())?.0;
+                    let cert = cert.insert_packets(sig.clone())
+                        // This should not fail.
+                        .map_err(|err| {
+                            Error::OperationalError(
+                                error::OperationalError::ImportError(
+                                    error::ImportError::BrokenArtifact(
+                                        error::BrokenArtifact::BrokenRevocation(
+                                            error::BrokenRevocation {
+                                                packet: sig.clone().into(),
+                                                error: Arc::new(err),
+                                            }))))
+                        })?.0;
 
                     let artifact = output::Artifact::Revocation(
                         output::Revocation {
@@ -1061,20 +1291,21 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
             }
         }
 
-        if let Some(&bad) = bad.first() {
+        let err = if let Some(&bad) = bad.first() {
+            let err = error::ImportError::ImportingError(
+                error::ImportingError::RevocationImportError(
+                    error::RevocationImportError {
+                        rev: sig,
+                        error: Arc::new(anyhow::anyhow!(
+                            "Appears to be a revocation for {}, \
+                             but the revocation certificate is not valid \
+                             for that certificate",
+                            bad)),
+                    }));
             Self::report_failure(
-                params, params_once,
-                output::Breakage::ImportError(
-                    output::Artifact::Revocation(
-                        output::Revocation {
-                            rev: sig,
-                        })),
-                anyhow::anyhow!(
-                    "Appears to be a revocation for {}, \
-                     but the revocation certificate is not valid \
-                     for that certificate",
-                    bad),
-                &mut *stats)?;
+                params, params_once, err.clone(), &mut *stats)?;
+
+            err
         } else if ! missing.is_empty() {
             // Dedup issuers.  If we have a key ID that aliases a
             // fingerprint, only keep the fingerprint.
@@ -1102,35 +1333,41 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                 .chain(keyids.into_iter())
                 .collect::<Vec<&KeyHandle>>();
 
-            Self::report_failure(
-                params, params_once,
-                output::Breakage::ImportError(
-                    output::Artifact::Revocation(
-                        output::Revocation {
-                            rev: sig,
-                        })),
-                anyhow::anyhow!(
-                    "Appears to be a revocation for {}, \
-                     but no certificate is available",
-                    missing.iter()
-                        .map(|issuer| issuer.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" or ")),
-                &mut *stats)?;
-        } else {
-            Self::report_failure(
-                params, params_once,
-                output::Breakage::BrokenArtifact(
-                    output::BrokenArtifact::BrokenRevocation(
-                        output::BrokenRevocation {
-                            packet: sig.into(),
-                        })),
-                anyhow::anyhow!(
-                    "Revocation is malformed, missing issuer packet"),
-                &mut *stats)?;
-        }
+            let err = error::ImportError::ImportingError(
+                error::ImportingError::RevocationImportError(
+                    error::RevocationImportError {
+                        rev: sig,
+                        error: Arc::new(anyhow::anyhow!(
+                            "Appears to be a revocation for {}, \
+                             but no certificate is available",
+                            missing.iter()
+                                .map(|issuer| issuer.to_string())
+                                .collect::<Vec<_>>()
+                                .join(" or "))),
+                    }));
 
-        Err(anyhow::anyhow!("Failed to import revocation certificate"))
+            Self::report_failure(
+                params, params_once, err.clone(), &mut *stats)?;
+
+            err
+        } else {
+            let err = error::ImportError::BrokenArtifact(
+                error::BrokenArtifact::BrokenRevocation(
+                    error::BrokenRevocation {
+                        packet: sig.into(),
+                        error: Arc::new(anyhow::anyhow!(
+                            "Revocation is malformed, missing issuer \
+                             packet")),
+                    }));
+
+            Self::report_failure(
+                params, params_once, err.clone(), &mut *stats)?;
+
+            err
+        };
+
+        Err(Error::OperationalError(
+            error::OperationalError::ImportError(err)))
     }
 
     /// Imports certificates from autocrypt headers.
@@ -1139,29 +1376,33 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
     /// communicate to the receiver what the sender's OpenPGP
     /// certificate is.  If the message is sent to multiple parties,
     /// the message may also include so-called gossip, which are the
-    /// certificates that the sender used for each of the recipients.
+    /// certificates that the sender allegedly` used for each of the
+    /// recipients.
     ///
-    /// This function imports certificates found in autocrypt headers.
-    /// As the gossip headers are stored in the message, it also
-    /// decrypt the message, and verifies the signature.  If the
-    /// plaintext was signed using the sender's certificate, it
-    /// imports the gossip headers.
+    /// This function imports certificates found in any autocrypt
+    /// headers.  If the email headers include an autocrypt header,
+    /// this function will also attempt to decrypt message body and
+    /// verify the signature.  If the body was encrypted and the
+    /// signature is valid, it will import any gossip headers.  Note:
+    /// this function will not try to decrypt the message body if
+    /// there are no autocrypt headers.
     ///
     /// This function processes a single email message.  If passed a
     /// mailbox, it will only process the first message.
     ///
     /// This function emits [`Output::ImportingFailed`] and returns an
     /// error if the input is not an email.  If the input is an email,
-    /// and does not contain an autocrypt, this function emits
-    /// [`Output::ImportingFailed`] and returns success.  If the
-    /// message can't be decrypted or the signature can't be verified,
-    /// the error is propagated using [`Output::DecryptedAutocrypt`],
-    /// but it does not cause the function to return an error.
+    /// and does not contain an autocrypt header, this function emits
+    /// [`Output::ImportingFailed`], but it does not cause the
+    /// function to return an error.  Similarly, if the message can't
+    /// be decrypted or the signature can't be verified, the error is
+    /// propagated using [`Output::DecryptedAutocrypt`], but it does
+    /// not cause the function to return an error.
     pub fn import_autocrypt<'a, P>(
         self,
         source: impl std::io::Read + Send + Sync,
         prompt: P)
-        -> Result<()>
+        -> Result<(), Error>
     where
         P: prompt::Prompt + 'a,
     {
@@ -1187,8 +1428,10 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
         params_once.stream.output(
             &params,
             Output::Report(output::Report {
+                artifact_type: output::ArtifactType::Autocrypt,
                 stats,
-            }))?;
+            }))
+            .map_err(|err| Error::StreamOutputError(err))?;
 
         result
     }
@@ -1199,7 +1442,7 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                              mut source: Box<dyn BufferedReader<Cookie> + 'a>,
                              mut stats: &mut ImportStats,
                              prompt: Box<dyn prompt::Prompt + 'a>)
-        -> Result<()>
+        -> Result<(), Error>
     {
         let Params {
             sequoia,
@@ -1221,15 +1464,16 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
         };
         let (ac, from_addr) = match ac() {
             Err(err) => {
+                let err = error::ImportError::BrokenArtifact(
+                    error::BrokenArtifact::BrokenAutocrypt(
+                        error::BrokenAutocrypt {
+                            error: Arc::new(err.context("Not an email")),
+                        }));
+
                 Self::report_failure(
-                    params, params_once,
-                    output::Breakage::BrokenArtifact(
-                        output::BrokenArtifact::BrokenAutocrypt(
-                            output::BrokenAutocrypt {
-                            })),
-                    err.context("Not an email"),
-                    &mut *stats)?;
-                return Err(anyhow::anyhow!("Input is not an email"));
+                    params, params_once, err.clone(), &mut *stats)?;
+                return Err(Error::OperationalError(
+                    error::OperationalError::ImportError(err)));
             }
             Ok((ac, from_addr)) => (ac, from_addr),
         };
@@ -1323,11 +1567,9 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
         } else {
             Self::report_failure(
                 params, params_once,
-                output::Breakage::BrokenArtifact(
-                    output::BrokenArtifact::BrokenAutocrypt(
-                        output::BrokenAutocrypt {
-                        })),
-                anyhow::anyhow!("No autocrypt header"),
+                error::ImportError::NoAutocryptHeader(
+                    error::NoAutocryptHeader {
+                    }),
                 &mut *stats)?;
             return Ok(());
         };
@@ -1358,7 +1600,8 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
                 sender_attributes: Arc::clone(&sender_attributes.1),
                 decryption_output,
                 decrypted,
-            }))?;
+            }))
+            .map_err(|err| Error::StreamOutputError(err))?;
 
         if let Err(_err) = decryption_result {
             // The decryption failed, but we imported the Autocrypt
@@ -1368,19 +1611,17 @@ impl<'sequoia, 'stream> Builder<'sequoia, 'stream>
 
         let ac = match autocrypt::AutocryptHeaders::from_bytes(&plaintext) {
             Err(err) => {
-                // anyhow doesn't implement clone; make a shallow
-                // copy.
-                let err_ = anyhow::anyhow!(err.to_string())
-                    .context("Parsing email");
+                let err = error::ImportError::BrokenArtifact(
+                    error::BrokenArtifact::BrokenAutocrypt(
+                        error::BrokenAutocrypt {
+                            error: Arc::new(err),
+                        }));
+
                 Self::report_failure(
-                    params, params_once,
-                    output::Breakage::BrokenArtifact(
-                        output::BrokenArtifact::BrokenAutocrypt(
-                            output::BrokenAutocrypt {
-                            })),
-                    err,
-                    &mut *stats)?;
-                return Err(err_);
+                    params, params_once, err.clone(), &mut *stats)?;
+
+                return Err(Error::OperationalError(
+                    error::OperationalError::ImportError(err)));
             }
             Ok(ac) => {
                 ac
@@ -1433,39 +1674,53 @@ mod tests {
     fn check(output: Vec<Output>,
              imports_expected: usize, errors_expected: usize)
     {
+        let mut saw_error = false;
         let mut saw_report = false;
-        let mut imports_count = 0;
-        let mut errors_count = 0;
+        let mut import_count = 0;
+        let mut import_error_count = 0;
 
         eprintln!("Start of import");
         for o in output.iter() {
             match o {
-                Output::Imported(_) => {
+                err @ Output::OperationalError(_)
+                    | err @ Output::SystemError(_)
+                    | err @ Output::ArgumentError(_) =>
+                {
+                    eprintln!("Error: {:?}", err);
+                    assert!(! saw_error);
                     assert!(! saw_report);
+
+                    saw_error = true;
+                }
+
+                Output::Imported(_) => {
                     eprintln!("- Imported");
-                    imports_count += 1;
+                    assert!(! saw_report);
+                    assert!(! saw_error);
+                    import_count += 1;
                 }
                 Output::ImportingFailed(failure) => {
-                    assert!(! saw_report);
                     eprintln!("- ImportingFailed: {}", failure);
-                    match failure.breakage {
-                        output::Breakage::NoCertStore(_) => (),
-                        output::Breakage::NoData(_) => (),
-                        output::Breakage::ParseError(_)
-                            | output::Breakage::BrokenArtifact(_)
-                            | output::Breakage::ImportError(_) =>
+                    assert!(! saw_report);
+                    assert!(! saw_error);
+                    match failure {
+                        error::ImportError::BrokenArtifact(_)
+                            | error::ImportError::ImportingError(_) =>
                         {
-                            errors_count += 1;
+                            import_error_count += 1;
                         }
+                        _ => (),
                     }
                 }
                 Output::DecryptedAutocrypt(_) => {
-                    assert!(! saw_report);
                     eprintln!("- DecryptedAutocrypt");
+                    assert!(! saw_report);
+                    assert!(! saw_error);
                 }
                 Output::Report(report) => {
                     eprintln!("- Report");
                     assert!(! saw_report);
+                    assert!(! saw_error);
                     saw_report = true;
 
                     eprintln!("  Imported {}, updated {}, \
@@ -1479,21 +1734,21 @@ mod tests {
                         + report.stats.certs.unchanged_certs()
                         + report.stats.certs.updated_certs();
                     assert_eq!(stats_imported,
-                               imports_count,
+                               import_count,
                                "imports: stats: {}; count: {}",
-                               stats_imported, imports_count);
+                               stats_imported, import_count);
                     assert_eq!(report.stats.certs.errors(),
-                               errors_count,
+                               import_error_count,
                                "errors: stats {}; count: {}",
-                               report.stats.certs.errors(), errors_count);
+                               report.stats.certs.errors(), import_error_count);
 
-                    if imports_expected != imports_count
-                        || errors_expected != errors_count
+                    if imports_expected != import_count
+                        || errors_expected != import_error_count
                     {
                         panic!("Imported {}, expected {}; \
                                 {} errors, expected: {}",
-                               imports_count, imports_expected,
-                               errors_count, errors_expected);
+                               import_count, imports_expected,
+                               import_error_count, errors_expected);
                     }
                 }
             }
@@ -1504,24 +1759,24 @@ mod tests {
     }
 
     #[test]
-    fn certs() {
+    fn keyring() {
         let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
 
         // Empty file.
         let mut output = Vec::new();
         let result = sq.cert_import()
             .stream(&mut output)
-            .import_certs(std::io::Cursor::new(b""));
+            .import_keyring(std::io::Cursor::new(b""));
 
         check(output, 0, 0);
-        assert!(result.is_err());
+        assert!(result.is_ok());
 
         // Junk.
         let input = vec![b'!'; 16 * 1024];
         let mut output = Vec::new();
         let result = sq.cert_import()
             .stream(&mut output)
-            .import_certs(std::io::Cursor::new(&input));
+            .import_keyring(std::io::Cursor::new(&input));
 
         check(output, 0, 0);
         assert!(result.is_err());
@@ -1541,7 +1796,7 @@ mod tests {
         let mut output = Vec::new();
         let result = sq.cert_import()
             .stream(&mut output)
-            .import_certs(std::io::Cursor::new(&input[..]));
+            .import_keyring(std::io::Cursor::new(&input[..]));
 
         check(output, 1, 0);
         assert!(result.is_ok());
@@ -1553,7 +1808,7 @@ mod tests {
         let mut output = Vec::new();
         let result = sq.cert_import()
             .stream(&mut output)
-            .import_certs(std::io::Cursor::new(&input[..]));
+            .import_keyring(std::io::Cursor::new(&input[..]));
 
         check(output, 2, 0);
         assert!(result.is_ok());
@@ -1566,11 +1821,66 @@ mod tests {
         let mut output = Vec::new();
         let result = sq.cert_import()
             .stream(&mut output)
-            .import_certs(std::io::Cursor::new(&input[..]));
+            .import_keyring(std::io::Cursor::new(&input[..]));
 
         check(output, 2, 1);
-        // An error is returned if there are any problems.
-        assert!(result.is_err());
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn certs() {
+        let sq = Sequoia::builder().ephemeral().unwrap().build().unwrap();
+
+        let mut output = Vec::new();
+        sq.cert_import()
+            .stream(&mut output)
+            .import_certs(Vec::new())
+            .expect("Can import zero certificates");
+        check(output, 0, 0);
+
+        let mut output = Vec::new();
+        sq.cert_import()
+            .stream(&mut output)
+            .import_certs([])
+            .expect("Can import zero certificates");
+        check(output, 0, 0);
+
+        let mut output = Vec::new();
+        sq.cert_import()
+            .stream(&mut output)
+            .import_certs(std::iter::empty())
+            .expect("Can import zero certificates");
+        check(output, 0, 0);
+
+        let (alice, _alice_rev) = CertBuilder::new()
+            .add_userid("<alice@example.org>")
+            .generate()
+            .unwrap();
+        let (bob, _bob_rev) = CertBuilder::new()
+            .add_userid("<bob@example.org>")
+            .generate()
+            .unwrap();
+
+        let mut output = Vec::new();
+        sq.cert_import()
+            .stream(&mut output)
+            .import_certs(vec![alice.clone(), bob.clone()])
+            .expect("Can import zero certificates");
+        check(output, 2, 0);
+
+        let mut output = Vec::new();
+        sq.cert_import()
+            .stream(&mut output)
+            .import_certs([alice.clone(), bob.clone()])
+            .expect("Can import zero certificates");
+        check(output, 2, 0);
+
+        let mut output = Vec::new();
+        sq.cert_import()
+            .stream(&mut output)
+            .import_certs([alice.clone(), bob.clone()].iter().cloned())
+            .expect("Can import zero certificates");
+        check(output, 2, 0);
     }
 
     #[test]
@@ -1649,7 +1959,7 @@ mod tests {
         let mut output = Vec::new();
         let result = sq.cert_import()
             .stream(&mut output)
-            .import_certs(std::io::Cursor::new(&input[..]));
+            .import_keyring(std::io::Cursor::new(&input[..]));
 
         check(output, 1, 0);
         assert!(result.is_ok());
@@ -1714,7 +2024,7 @@ Hi!
 "),
                 prompt::Cancel::new());
 
-        check(output, 0, 1);
+        check(output, 0, 0);
         if let Err(err) = result {
             panic!("Failed to import certificates: {:?}", err);
         }
