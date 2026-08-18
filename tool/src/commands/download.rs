@@ -181,6 +181,7 @@ pub fn dispatch(sq: Sq, c: download::Command)
     let (self_auth_designators, signer_designators, _with_passwords) =
         c.signers.partition(|signer| {
             matches!(signer, CertDesignator::Cert(_))
+            || matches!(signer, CertDesignator::File(_))
         });
 
     let signers =
