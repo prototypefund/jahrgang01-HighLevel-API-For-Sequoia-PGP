@@ -1,12 +1,13 @@
 use std::cmp::Ordering;
-use std::io::IsTerminal;
-use std::io:: Write;
+use std::collections::HashMap;
 use std::time::SystemTime;
 use std::sync::Arc;
 
-use termcolor::{WriteColor, StandardStream, ColorChoice, ColorSpec, Color};
+use termcolor::Color;
 
 use anyhow::Context;
+
+use derive_more::Display;
 
 use sequoia::openpgp;
 use openpgp::Result;
@@ -28,6 +29,8 @@ use cert_store::LazyCert;
 use cert_store::StoreUpdate;
 
 use sequoia::types::TrustThreshold;
+
+use sequoia::config::Verbosity;
 
 use crate::{
     Sq,
@@ -192,11 +195,492 @@ fn update_subkey_binding<P>(sq: &Sq,
     Ok(sig)
 }
 
-pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
-    // Number of certs that have issues.
-    let mut certs_with_issues = 0;
+#[derive(Default)]
+struct LintStats{
+    // The number of valid and invalid certificates (according to
+    // SP+SHA-1).
+    certs_valid: usize,
+    certs_invalid: usize,
+
+    // Certificates that are revoked.
+    certs_revoked: usize,
+    certs_with_inadequota_revocations: usize,
+    certs_expired: usize,
+
+    // Certificates that are valid and have a valid User ID.
+    certs_sp_sha1_userids: usize,
+    certs_with_a_sha1_protected_userid: usize,
+    certs_with_only_sha1_protected_userids: usize,
+
+    // Subkeys.
+    certs_with_subkeys: usize,
+    certs_with_a_sha1_protected_binding_sig: usize,
+    certs_with_signing_subkeys: usize,
+    certs_with_sha1_protected_backsig: usize,
+
     // Whether we were unable to fix at least one issue.
-    let mut unfixed_issue = 0;
+    unfixed_issue: usize,
+}
+
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, Display)]
+enum LintType {
+    #[display("Invalid under all policies")]
+    InvalidAll,
+    #[display("Invalid under the standard policy")]
+    InvalidStandardPolicy,
+    #[display("Expired under the standard policy")]
+    ExpiredStandardPolicy,
+    #[display("User ID protected by SHA-1")]
+    SHA1UserID,
+    #[display("Binding signature uses SHA-1")]
+    SHA1BindingSignature,
+    #[display("Backsig uses SHA-1")]
+    SHA1Backsig,
+    #[display("Revocation certificate uses SHA-1")]
+    SHA1RevocationCertificate,
+    #[display("Invalid backsig")]
+    InvalidBacksig,
+}
+
+struct LintIssue {
+    issue: LintType,
+    message: String,
+}
+
+struct LintResult {
+    issues: Vec<LintIssue>,
+    updates: Vec<Signature>,
+}
+
+fn lint_cert(
+    cert: &Cert, // The certificate to be linted.
+    sp: &StandardPolicy,
+    sp_sha1: &StandardPolicy,
+    reference_time: SystemTime,
+    stats: &mut LintStats,
+    fix: bool,
+    sq: &Sq)
+    -> LintResult
+{
+    let mut result = LintResult {
+        issues: Vec::new(),
+        updates: Vec::new(),
+    };
+
+    macro_rules! diag {
+        ($type:expr, $($arg:tt)*) => {
+            result.issues.push(LintIssue {
+                issue: $type,
+                message: format!($($arg)*),
+            })
+        };
+    }
+
+    let sp_vc = cert.with_policy(sp, reference_time);
+
+    let sp_sha1_vc = cert.with_policy(sp_sha1, reference_time);
+    if let Err(ref err) = sp_sha1_vc {
+        diag!(LintType::InvalidAll,
+              "not valid under the standard policy + SHA-1: {}", err);
+        stats.certs_invalid += 1;
+        stats.unfixed_issue += 1;
+        return result;
+    }
+    let sp_sha1_vc = sp_sha1_vc.unwrap();
+
+    stats.certs_valid += 1;
+
+    // Check if the certificate is revoked.
+    //
+    // There are four cases to consider:
+    //
+    //   1. SHA1 certificate,   SHA1 revocation certificate
+    //   2. SHA1 certificate,   SHA256 revocation certificate
+    //   3. SHA256 certificate, SHA1 revocation certificate
+    //   4. SHA256 certificate, SHA256 revocation certificate
+    //
+    // When the revocation certificate uses SHA256,
+    // there is nothing to do even if something else
+    // relies on SHA1: the certificate should be
+    // ignore, because it is revoked!
+    //
+    // In the case that we have a SHA1 certificate and
+    // a SHA1 revocation certificate, we also don't
+    // have to do anything: either the whole
+    // certificate will be considered invalid or
+    // implementation accepts SHA1 and it will be
+    // considered revoked.
+    //
+    // So, the only case that we have to fix is when
+    // the certificate uses SHA256, but the revocation
+    // certificate uses SHA1.  In this case, we need
+    // to upgrade the revocation certificate.
+    if let RevocationStatus::Revoked(mut revs)
+        = sp_sha1_vc.revocation_status()
+    {
+        stats.certs_revoked += 1;
+
+        if sp_vc.is_err() {
+            // Cases #1 and #2.  Nothing to do.
+           return result;
+        }
+
+        // Dedup based on creation time and the reason
+        // for revocation.  Prefer revocations that do
+        // not use SHA-1.
+        let cmp = |a: &&Signature, b: &&Signature| -> Ordering
+        {
+            a.signature_creation_time()
+                .cmp(&b.signature_creation_time())
+                .then(a.reason_for_revocation()
+                      .cmp(&b.reason_for_revocation()))
+        };
+
+        revs.sort_by(cmp);
+        revs.dedup_by(
+            |a: &mut &Signature, b: &mut &Signature| -> bool
+            {
+                let x = cmp(a, b);
+                if x != Ordering::Equal {
+                    return false;
+                }
+
+                // Prefer the non-SHA-1 variant.
+                // Recall: if the elements are
+                // considered equal, a is removed and
+                // b is kept.
+                if GOOD_HASHES.contains(&a.hash_algo())
+                    && b.hash_algo() == HashAlgorithm::SHA1
+                {
+                    *b = *a;
+                }
+                true
+            });
+
+        // See what revocation certificates need to be
+        // fixed.
+        let mut inadequate_revocation = false;
+        for rev in revs {
+            if rev.hash_algo() == HashAlgorithm::SHA1 {
+                if ! inadequate_revocation {
+                    inadequate_revocation = true;
+                    stats.certs_with_inadequota_revocations += 1;
+                }
+
+                diag!(LintType::SHA1RevocationCertificate,
+                    "revocation certificate {:02X}{:02X} uses SHA-1",
+                    rev.digest_prefix()[0],
+                    rev.digest_prefix()[1]);
+                if fix {
+                    match update_cert_revocation(&sq, &cert, rev, &reference_time)
+                    {
+                        Ok(sig) => {
+                            result.updates.push(sig);
+                        }
+                        Err(err) => {
+                            stats.unfixed_issue += 1;
+                            weprintln!("Certificate {}: \
+                                        Failed to update \
+                                        revocation certificate \
+                                        {:02X}{:02X}: {}",
+                                       cert.keyid().to_hex(),
+                                       rev.digest_prefix()[0],
+                                       rev.digest_prefix()[1],
+                                       err);
+                        }
+                    }
+                }
+            }
+
+            continue;
+        }
+        return result;
+    }
+
+
+    // Check if the certificate is alive.
+    match (sp_sha1_vc.alive(),
+           sp_vc.as_ref().map(|vc| vc.alive()))
+    {
+        (Err(_), Err(_)) => {
+            // SP+SHA1: Not alive, SP: Invalid
+            //
+            // It only uses SHA1, and under SP+SHA1,
+            // it is expired.  Invalid or expired, we
+            // don't need to fix it.
+            stats.certs_expired += 1;
+            return result;
+        }
+        (Err(_), Ok(Err(_))) => {
+            // SP+SHA1: Not alive, SP: Not alive.
+            //
+            // However you look at it, it's expired.
+            stats.certs_expired += 1;
+            return result;
+        }
+        (Err(_), Ok(Ok(_))) => {
+            // SP+SHA1: Not alive, SP: Alive
+            //
+            // Impossible.
+            panic!();
+        }
+        (Ok(_), Err(_)) => {
+            // SP+SHA1: Alive, SP: Invalid.
+            //
+            // The certificate only uses SHA-1.  Lint
+            // it as usual.
+            ()
+        }
+        (Ok(_), Ok(Err(_))) => {
+            // SP+SHA1: Alive, SP: Not alive.
+            //
+            // We have a binding signature using SHA1
+            // that says the certificate does not
+            // expire, and a newer binding signature
+            // using SHA2+ that is expired.
+            //
+            // Linting should(tm) fix this.
+            diag!(LintType::ExpiredStandardPolicy,
+                  "live under SP+SHA1, but expire under SP");
+        }
+        (Ok(_), Ok(Ok(_))) => {
+            // SP+SHA1: Alive, SP: Alive.  Lint it as
+            // usual.
+            ()
+        }
+    }
+
+
+    if let Err(ref err) = sp_vc {
+        diag!(LintType::InvalidStandardPolicy,
+              "invalid under the standard policy: {}", err);
+    }
+
+
+    // User IDs that are not revoked, and valid under
+    // the standard policy + SHA-1.
+    let mut a_userid = false;
+    let mut sha1_protected_userid = false;
+    let mut not_sha1_protected_userid = false;
+
+    let not_revoked = |ua: &ValidUserIDAmalgamation| -> bool {
+        if let RevocationStatus::Revoked(_)
+            = ua.revocation_status()
+        {
+            false
+        } else {
+            true
+        }
+    };
+
+    for ua in sp_sha1_vc.userids().filter(not_revoked) {
+        if ! a_userid {
+            a_userid = true;
+            stats.certs_sp_sha1_userids += 1;
+        }
+
+        let sig = ua.binding_signature();
+        if sig.hash_algo() == HashAlgorithm::SHA1 {
+            diag!(LintType::SHA1UserID, "user ID ({}) protected by SHA-1",
+                  ui::Safe(ua.userid()));
+
+            if !sha1_protected_userid {
+                sha1_protected_userid = true;
+                stats.certs_with_a_sha1_protected_userid += 1;
+            }
+            if fix {
+                match update_user_id_binding(
+                    &sq, &ua, &reference_time)
+                {
+                    Ok(sig) => {
+                        result.updates.push(sig);
+                    }
+                    Err(err) => {
+                        stats.unfixed_issue += 1;
+                        weprintln!("Certificate {}: User ID {}: \
+                                    Failed to update \
+                                    binding signature: {}",
+                                   cert.keyid().to_hex(),
+                                   ui::Safe(ua.userid()),
+                                   err);
+                    }
+                }
+            }
+        } else {
+            if !not_sha1_protected_userid {
+                not_sha1_protected_userid = true;
+            }
+        }
+    }
+
+    if sha1_protected_userid && ! not_sha1_protected_userid {
+        stats.certs_with_only_sha1_protected_userids += 1;
+    }
+
+    let sha1_subkeys: Vec<_> = sp_sha1_vc
+        .keys().subkeys()
+        .revoked(false).alive()
+        .collect();
+    if sha1_subkeys.len() > 0 {
+        stats.certs_with_subkeys += 1;
+
+        // Does this certificate have any subkeys whose
+        // binding signatures use SHA-1?
+        let mut uses_sha1_protected_binding_sig = false;
+        let mut uses_certs_with_signing_subkeys = false;
+        let mut uses_sha1_protected_backsig = false;
+        for ka in sha1_subkeys.into_iter() {
+            let sig = ka.binding_signature();
+            if sig.hash_algo() == HashAlgorithm::SHA1 {
+                diag!(LintType::SHA1BindingSignature,
+                      "key {} uses a SHA-1-protected binding signature",
+                      ka.key().keyid().to_hex());
+                if ! uses_sha1_protected_binding_sig {
+                    uses_sha1_protected_binding_sig = true;
+                    stats.certs_with_a_sha1_protected_binding_sig += 1;
+                }
+                if fix {
+                    match update_subkey_binding(
+                        &sq, &ka, &reference_time)
+                    {
+                        Ok(sig) => result.updates.push(sig),
+                        Err(err) => {
+                            stats.unfixed_issue += 1;
+                            weprintln!("Certificate {}, key {}: \
+                                        Failed to update \
+                                        binding signature: {}",
+                                       cert.keyid().to_hex(),
+                                       ka.key().keyid().to_hex(),
+                                       err);
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            // Check if the backsig uses SHA-1.
+
+            if ! ka.has_any_key_flag(
+                KeyFlags::empty()
+                    .set_signing()
+                    .set_certification())
+            {
+                // No backsig required.
+                continue;
+            }
+
+            if ! uses_certs_with_signing_subkeys {
+                uses_certs_with_signing_subkeys = true;
+                stats.certs_with_signing_subkeys += 1;
+            }
+
+            // Get the cryptographically valid backsigs.
+            let mut backsigs: Vec<_> = sig.embedded_signatures()
+                .filter(|backsig| {
+                    (*backsig).clone().verify_primary_key_binding(
+                        cert.primary_key().key(),
+                        ka.key()).is_ok()
+                })
+                .collect();
+            if backsigs.len() == 0 {
+                // We can't get here.  If the key is
+                // valid under sp+SHA-1, and requires
+                // a backsig, then it must have a
+                // valid backsig.
+                panic!("Valid signing-capable subkey without \
+                        a valid backsig?");
+            }
+            backsigs.sort();
+            backsigs.dedup();
+
+            if backsigs.len() > 1 {
+                weprintln!("Warning: multiple cryptographically \
+                            valid backsigs.");
+            }
+
+            if backsigs
+                .iter()
+                .any(|s| {
+                    sp.signature(s, ka.key().hash_algo_security())
+                        .is_ok()
+                })
+            {
+                // It's valid under the standard
+                // policy.  We're fine.
+            } else if backsigs
+                .iter()
+                .any(|s| {
+                    sp_sha1.signature(s, ka.key().hash_algo_security())
+                        .is_ok()
+                })
+            {
+                // It's valid under SP+SHA-1 policy.
+                // Update it.
+                diag!(LintType::SHA1Backsig,
+                      "key {} uses a {}-protected binding signature, \
+                       but a SHA-1-protected backsig",
+                      ka.key().keyid().to_hex(),
+                      sig.hash_algo());
+                if ! uses_sha1_protected_backsig {
+                    uses_sha1_protected_backsig = true;
+                    stats.certs_with_sha1_protected_backsig += 1;
+                }
+                if fix {
+                    match update_subkey_binding(
+                        &sq, &ka, &reference_time)
+                    {
+                        Ok(sig) => result.updates.push(sig),
+                        Err(err) => {
+                            stats.unfixed_issue += 1;
+                            weprintln!("Certificate {}, key: {}: \
+                                        Failed to update \
+                                        binding signature: {}",
+                                       cert.keyid().to_hex(),
+                                       ka.key().keyid().to_hex(),
+                                       err);
+                        }
+                    }
+                }
+            } else {
+                let sig = backsigs[0];
+                let err = sp_sha1.signature(sig, ka.key().hash_algo_security()).unwrap_err();
+                diag!(LintType::InvalidBacksig,
+                      "backsig {:02X}{:02X} for {} is not valid under \
+                       SP+SHA-1: {}.  Ignoring.",
+                      sig.digest_prefix()[0],
+                      sig.digest_prefix()[1],
+                      ka.key().keyid().to_hex(),
+                      err);
+                stats.unfixed_issue += 1;
+            }
+        }
+    }
+
+    result
+}
+
+
+macro_rules! color_write {
+    ($color:expr, $($arg:tt)*) => {{
+        use std::io::{IsTerminal, Write};
+        use termcolor::{ColorChoice, ColorSpec, StandardStream, WriteColor};
+
+        if std::io::stderr().is_terminal() {
+            let mut stderr = StandardStream::stderr(ColorChoice::Auto);
+            stderr.set_color(ColorSpec::new().set_fg(Some($color)))?;
+            write!(&mut stderr, $($arg)*)?;
+            stderr.reset()?;
+        } else {
+            eprint!($($arg)*);
+        }
+    }};
+}
+
+
+
+pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
+    let mut stats: LintStats =  LintStats::default();
 
     let at = sq.policy().time().unwrap_or_else(|| SystemTime::now());
 
@@ -210,27 +694,6 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
     let mut sp_sha1 = StandardPolicy::at(at);
     sp_sha1.accept_hash(HashAlgorithm::SHA1);
     let sp_sha1 = &sp_sha1;
-
-    // The number of valid and invalid certificates (according to
-    // SP+SHA-1).
-    let mut certs_valid = 0;
-    let mut certs_invalid = 0;
-
-    // Certificates that are revoked.
-    let mut certs_revoked = 0;
-    let mut certs_with_inadequota_revocations = 0;
-    let mut certs_expired = 0;
-
-    // Certificates that are valid and have a valid User ID.
-    let mut certs_sp_sha1_userids = 0;
-    let mut certs_with_a_sha1_protected_userid = 0;
-    let mut certs_with_only_sha1_protected_userids = 0;
-
-    // Subkeys.
-    let mut certs_with_subkeys = 0;
-    let mut certs_with_a_sha1_protected_binding_sig = 0;
-    let mut certs_with_signing_subkeys = 0;
-    let mut certs_with_sha1_protected_backsig = 0;
 
     let reference_time = sq.time();
 
@@ -269,452 +732,47 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
         None
     };
 
-    {
-        'next_cert: for cert in certs {
-            // Whether we found at least one issue.
-            let mut found_issue = false;
+    let verbosity = sq.config().verbosity();
 
-            macro_rules! diag {
-                ($($arg:tt)*) => {{
-                    // found_issue may appear to be unused if
-                    // diag is immediately followed by a
-                    // continue or break.
-                    #[allow(unused_assignments)]
-                    {
-                        if ! found_issue {
-                            certs_with_issues += 1;
-                            found_issue = true;
-                        }
-                        if ! sq.quiet() {
-                            weprintln!($($arg)*);
-                        }
-                    }
-                }};
+    let mut certs_with_issues = 0;
+
+    let mut issue_stats = HashMap::new();
+
+    for cert in certs {
+        let result = lint_cert(&cert, sp, sp_sha1,reference_time, &mut stats,
+                               args.fix, &sq);
+        if result.issues.len() > 0 {
+            certs_with_issues += 1;
+        }
+
+        for issue in &result.issues {
+            *issue_stats.entry(issue.issue).or_insert(0) += 1;
+        }
+        if ! verbosity.quiet() {
+            if result.issues.len() > 0 {
+                color_write!(Color::Red, "× ");
+                weprintln!("{}: {} issues", cert.keyid().to_hex(), result.issues.len());
+            } else {
+                color_write!(Color::Green, "✓ ");
+                weprintln!("{}: No issues", cert.keyid().to_hex());
             }
-
-            let mut updates: Vec<Signature> = Vec::new();
-
-            macro_rules! next_cert {
-                () => {{
-                    if updates.len() > 0 {
-                        let cert = cert.insert_packets(updates)?.0;
-                        if let Some(mut out) = out.as_mut() {
-                            cert.as_tsk().serialize(&mut out)?;
-                        } else {
-                            let fpr = cert.fingerprint();
-                            let cert_store = sq.cert_store_or_else()?;
-                            cert_store.update(Arc::new(LazyCert::from(cert)))
-                                .with_context(|| {
-                                    format!("Error importing the {} into cert store",
-                                            fpr)
-                                })?;
-                        }
-                    }
-                    continue 'next_cert;
-                }}
+            for issue in &result.issues {
+                weprintln!("    - {}", issue.message);
             }
-
-            let sp_vc = cert.with_policy(sp, reference_time);
-
-            let sp_sha1_vc = cert.with_policy(sp_sha1, reference_time);
-            if let Err(ref err) = sp_sha1_vc {
-                diag!("Certificate {} is not valid under \
-                       the standard policy + SHA-1: {}",
-                      cert.keyid().to_hex(), err);
-                certs_invalid += 1;
-                unfixed_issue += 1;
-                continue;
+        }
+        if result.updates.len() > 0 {
+            let cert = cert.insert_packets(result.updates)?.0;
+            if let Some(mut out) = out.as_mut() {
+                cert.as_tsk().serialize(&mut out)?;
+            } else {
+                let fpr = cert.fingerprint();
+                let cert_store = sq.cert_store_or_else()?;
+                cert_store.update(Arc::new(LazyCert::from(cert)))
+                    .with_context(|| {
+                        format!("Error importing the {} into cert store",
+                                fpr)
+                    })?;
             }
-            let sp_sha1_vc = sp_sha1_vc.unwrap();
-
-            certs_valid += 1;
-
-            // Check if the certificate is revoked.
-            //
-            // There are four cases to consider:
-            //
-            //   1. SHA1 certificate,   SHA1 revocation certificate
-            //   2. SHA1 certificate,   SHA256 revocation certificate
-            //   3. SHA256 certificate, SHA1 revocation certificate
-            //   4. SHA256 certificate, SHA256 revocation certificate
-            //
-            // When the revocation certificate uses SHA256,
-            // there is nothing to do even if something else
-            // relies on SHA1: the certificate should be
-            // ignore, because it is revoked!
-            //
-            // In the case that we have a SHA1 certificate and
-            // a SHA1 revocation certificate, we also don't
-            // have to do anything: either the whole
-            // certificate will be considered invalid or
-            // implementation accepts SHA1 and it will be
-            // considered revoked.
-            //
-            // So, the only case that we have to fix is when
-            // the certificate uses SHA256, but the revocation
-            // certificate uses SHA1.  In this case, we need
-            // to upgrade the revocation certificate.
-            if let RevocationStatus::Revoked(mut revs)
-                = sp_sha1_vc.revocation_status()
-            {
-                certs_revoked += 1;
-
-                if sp_vc.is_err() {
-                    // Cases #1 and #2.  Nothing to do.
-                    next_cert!();
-                }
-
-                // Dedup based on creation time and the reason
-                // for revocation.  Prefer revocations that do
-                // not use SHA-1.
-                let cmp = |a: &&Signature, b: &&Signature| -> Ordering
-                {
-                    a.signature_creation_time()
-                        .cmp(&b.signature_creation_time())
-                        .then(a.reason_for_revocation()
-                              .cmp(&b.reason_for_revocation()))
-                };
-
-                revs.sort_by(cmp);
-                revs.dedup_by(
-                    |a: &mut &Signature, b: &mut &Signature| -> bool
-                    {
-                        let x = cmp(a, b);
-                        if x != Ordering::Equal {
-                            return false;
-                        }
-
-                        // Prefer the non-SHA-1 variant.
-                        // Recall: if the elements are
-                        // considered equal, a is removed and
-                        // b is kept.
-                        if GOOD_HASHES.contains(&a.hash_algo())
-                            && b.hash_algo() == HashAlgorithm::SHA1
-                        {
-                            *b = *a;
-                        }
-                        true
-                    });
-
-                // See what revocation certificates need to be
-                // fixed.
-                let mut inadequate_revocation = false;
-                for rev in revs {
-                    if rev.hash_algo() == HashAlgorithm::SHA1 {
-                        if ! inadequate_revocation {
-                            inadequate_revocation = true;
-                            certs_with_inadequota_revocations += 1;
-                        }
-
-                        diag!("Certificate {}: Revocation certificate \
-                               {:02X}{:02X} uses SHA-1.",
-                              cert.keyid().to_hex(),
-                              rev.digest_prefix()[0],
-                              rev.digest_prefix()[1]);
-                        if args.fix {
-                            match update_cert_revocation(
-                                &sq, &cert, rev, &reference_time)
-                            {
-                                Ok(sig) => {
-                                    updates.push(sig);
-                                }
-                                Err(err) => {
-                                    unfixed_issue += 1;
-                                    weprintln!("Certificate {}: \
-                                                Failed to update \
-                                                revocation certificate \
-                                                {:02X}{:02X}: {}",
-                                               cert.keyid().to_hex(),
-                                               rev.digest_prefix()[0],
-                                               rev.digest_prefix()[1],
-                                               err);
-                                }
-                            }
-                        }
-                    }
-
-                    continue;
-                }
-
-                next_cert!();
-            }
-
-
-            // Check if the certificate is alive.
-            match (sp_sha1_vc.alive(),
-                   sp_vc.as_ref().map(|vc| vc.alive()))
-            {
-                (Err(_), Err(_)) => {
-                    // SP+SHA1: Not alive, SP: Invalid
-                    //
-                    // It only uses SHA1, and under SP+SHA1,
-                    // it is expired.  Invalid or expired, we
-                    // don't need to fix it.
-                    certs_expired += 1;
-                    next_cert!();
-                }
-                (Err(_), Ok(Err(_))) => {
-                    // SP+SHA1: Not alive, SP: Not alive.
-                    //
-                    // However you look at it, it's expired.
-                    certs_expired += 1;
-                    next_cert!();
-                }
-                (Err(_), Ok(Ok(_))) => {
-                    // SP+SHA1: Not alive, SP: Alive
-                    //
-                    // Impossible.
-                    panic!();
-                }
-                (Ok(_), Err(_)) => {
-                    // SP+SHA1: Alive, SP: Invalid.
-                    //
-                    // The certificate only uses SHA-1.  Lint
-                    // it as usual.
-                    ()
-                }
-                (Ok(_), Ok(Err(_))) => {
-                    // SP+SHA1: Alive, SP: Not alive.
-                    //
-                    // We have a binding signature using SHA1
-                    // that says the certificate does not
-                    // expire, and a newer binding signature
-                    // using SHA2+ that is expired.
-                    //
-                    // Linting should(tm) fix this.
-                    diag!("Certificate {} is live under SP+SHA1, \
-                           but expire under SP.",
-                          cert.keyid().to_hex());
-                }
-                (Ok(_), Ok(Ok(_))) => {
-                    // SP+SHA1: Alive, SP: Alive.  Lint it as
-                    // usual.
-                    ()
-                }
-            }
-
-
-            if let Err(ref err) = sp_vc {
-                diag!("Certificate {} is not valid under \
-                       the standard policy: {}",
-                      cert.keyid().to_hex(), err);
-            }
-
-
-            // User IDs that are not revoked, and valid under
-            // the standard policy + SHA-1.
-            let mut a_userid = false;
-            let mut sha1_protected_userid = false;
-            let mut not_sha1_protected_userid = false;
-
-            let not_revoked = |ua: &ValidUserIDAmalgamation| -> bool {
-                if let RevocationStatus::Revoked(_)
-                    = ua.revocation_status()
-                {
-                    false
-                } else {
-                    true
-                }
-            };
-
-            for ua in sp_sha1_vc.userids().filter(not_revoked) {
-                if ! a_userid {
-                    a_userid = true;
-                    certs_sp_sha1_userids += 1;
-                }
-
-                let sig = ua.binding_signature();
-                if sig.hash_algo() == HashAlgorithm::SHA1 {
-                    diag!("Certificate {} contains a \
-                           User ID ({}) protected by SHA-1",
-                          cert.keyid().to_hex(),
-                          ui::Safe(ua.userid()));
-
-                    if !sha1_protected_userid {
-                        sha1_protected_userid = true;
-                        certs_with_a_sha1_protected_userid += 1;
-                    }
-                    if args.fix {
-                        match update_user_id_binding(
-                            &sq, &ua, &reference_time)
-                        {
-                            Ok(sig) => {
-                                updates.push(sig);
-                            }
-                            Err(err) => {
-                                unfixed_issue += 1;
-                                weprintln!("Certificate {}: User ID {}: \
-                                            Failed to update \
-                                            binding signature: {}",
-                                           cert.keyid().to_hex(),
-                                           ui::Safe(ua.userid()),
-                                           err);
-                            }
-                        }
-                    }
-                } else {
-                    if !not_sha1_protected_userid {
-                        not_sha1_protected_userid = true;
-                    }
-                }
-            }
-
-            if sha1_protected_userid && ! not_sha1_protected_userid {
-                certs_with_only_sha1_protected_userids += 1;
-            }
-
-            let sha1_subkeys: Vec<_> = sp_sha1_vc
-                .keys().subkeys()
-                .revoked(false).alive()
-                .collect();
-            if sha1_subkeys.len() > 0 {
-                certs_with_subkeys += 1;
-
-                // Does this certificate have any subkeys whose
-                // binding signatures use SHA-1?
-                let mut uses_sha1_protected_binding_sig = false;
-                let mut uses_certs_with_signing_subkeys = false;
-                let mut uses_sha1_protected_backsig = false;
-                for ka in sha1_subkeys.into_iter() {
-                    let sig = ka.binding_signature();
-                    if sig.hash_algo() == HashAlgorithm::SHA1 {
-                        diag!("Certificate {}, key {} uses a \
-                               SHA-1-protected binding signature.",
-                              cert.keyid().to_hex(),
-                              ka.key().keyid().to_hex());
-                        if ! uses_sha1_protected_binding_sig {
-                            uses_sha1_protected_binding_sig = true;
-                            certs_with_a_sha1_protected_binding_sig += 1;
-                        }
-                        if args.fix {
-                            match update_subkey_binding(
-                                &sq, &ka, &reference_time)
-                            {
-                                Ok(sig) => updates.push(sig),
-                                Err(err) => {
-                                    unfixed_issue += 1;
-                                    weprintln!("Certificate {}, key {}: \
-                                                Failed to update \
-                                                binding signature: {}",
-                                               cert.keyid().to_hex(),
-                                               ka.key().keyid().to_hex(),
-                                               err);
-                                }
-                            }
-                        }
-
-                        continue;
-                    }
-
-                    // Check if the backsig uses SHA-1.
-
-                    if ! ka.has_any_key_flag(
-                        KeyFlags::empty()
-                            .set_signing()
-                            .set_certification())
-                    {
-                        // No backsig required.
-                        continue;
-                    }
-
-                    if ! uses_certs_with_signing_subkeys {
-                        uses_certs_with_signing_subkeys = true;
-                        certs_with_signing_subkeys += 1;
-                    }
-
-                    // Get the cryptographically valid backsigs.
-                    let mut backsigs: Vec<_> = sig.embedded_signatures()
-                        .filter(|backsig| {
-                            (*backsig).clone().verify_primary_key_binding(
-                                cert.primary_key().key(),
-                                ka.key()).is_ok()
-                        })
-                        .collect();
-                    if backsigs.len() == 0 {
-                        // We can't get here.  If the key is
-                        // valid under sp+SHA-1, and requires
-                        // a backsig, then it must have a
-                        // valid backsig.
-                        panic!("Valid signing-capable subkey without \
-                                a valid backsig?");
-                    }
-                    backsigs.sort();
-                    backsigs.dedup();
-
-                    if backsigs.len() > 1 {
-                        weprintln!("Warning: multiple cryptographically \
-                                    valid backsigs.");
-                    }
-
-                    if backsigs
-                        .iter()
-                        .any(|s| {
-                            sp.signature(s, ka.key().hash_algo_security())
-                                .is_ok()
-                        })
-                    {
-                        // It's valid under the standard
-                        // policy.  We're fine.
-                    } else if backsigs
-                        .iter()
-                        .any(|s| {
-                            sp_sha1.signature(s, ka.key().hash_algo_security())
-                                .is_ok()
-                        })
-                    {
-                        // It's valid under SP+SHA-1 policy.
-                        // Update it.
-                        diag!("Certificate {}, key {} uses a \
-                               {}-protected binding signature, \
-                               but a SHA-1-protected backsig",
-                              cert.keyid().to_hex(),
-                              ka.key().keyid().to_hex(),
-                              sig.hash_algo());
-                        if ! uses_sha1_protected_backsig {
-                            uses_sha1_protected_backsig = true;
-                            certs_with_sha1_protected_backsig += 1;
-                        }
-                        if args.fix {
-                            match update_subkey_binding(
-                                &sq, &ka, &reference_time)
-                            {
-                                Ok(sig) => updates.push(sig),
-                                Err(err) => {
-                                    unfixed_issue += 1;
-                                    weprintln!("Certificate {}, key: {}: \
-                                                Failed to update \
-                                                binding signature: {}",
-                                               cert.keyid().to_hex(),
-                                               ka.key().keyid().to_hex(),
-                                               err);
-                                }
-                            }
-                        }
-                    } else {
-                        let sig = backsigs[0];
-                        let err = sp_sha1.signature(sig, ka.key().hash_algo_security()).unwrap_err();
-                        diag!("Cert {}: backsig {:02X}{:02X} for \
-                               {} is not valid under SP+SHA-1: {}.  \
-                               Ignoring.",
-                              cert.keyid().to_hex(),
-                              sig.digest_prefix()[0],
-                              sig.digest_prefix()[1],
-                              ka.key().keyid().to_hex(),
-                              err);
-                        unfixed_issue += 1;
-                    }
-                }
-            }
-
-            if !found_issue {
-                if let Err(err) = sp_vc {
-                    diag!("Certificate {} is not valid under \
-                           the standard policy: {}",
-                          cert.keyid().to_hex(), err);
-                }
-            }
-
-            next_cert!();
         }
     }
 
@@ -722,139 +780,131 @@ pub fn lint(sq: Sq, mut args: Command) -> Result<()> {
         out.finalize()?;
     }
 
-    let pl = |n, singular, plural| { if n == 1 { singular } else { plural } };
-    macro_rules! err {
-        ($n:expr, $($arg:tt)*) => {{
-            eprint!($($arg)*);
-            eprint!(" (");
-            if $n > 0 {
-                if std::io::stderr().is_terminal() {
-                    let mut stderr = StandardStream::stderr(ColorChoice::Auto);
-                    stderr.set_color(ColorSpec::new().set_fg(Some(Color::Red)))?;
-                    write!(&mut stderr, "BAD")?;
-                    stderr.reset()?;
-                } else {
-                    eprint!("BAD");
-                }
-            } else {
-                if std::io::stderr().is_terminal() {
-                    let mut stderr = StandardStream::stderr(ColorChoice::Auto);
-                    stderr.set_color(ColorSpec::new().set_fg(Some(Color::Green)))?;
-                    write!(&mut stderr, "GOOD")?;
-                    stderr.reset()?;
-                } else {
-                    eprint!("GOOD");
+    if ! sq.quiet() {
+        if sq.verbose(){
+            if issue_stats.len() > 0 {
+                eprintln!("\nIssues found");
+                for (key, value) in issue_stats {
+                    eprintln!(" • {}: {}", key, value);
                 }
             }
-            weprintln!(")");
-        }};
+        }
+        print_lint_stats(stats, certs_with_issues,
+                         sq.config().verbosity(), args.fix)?;
     }
 
-    if ! sq.quiet() {
-        weprintln!("Examined {} {}.",
-                   certs_valid + certs_invalid,
-                   pl(certs_valid + certs_invalid,
-                      "certificate", "certificates"));
+    Ok(())
+}
 
-        err!(certs_invalid,
-             "  {} {} invalid and {} not linted.",
-             certs_invalid,
-             pl(certs_invalid, "certificate is", "certificates are"),
-             pl(certs_invalid, "was", "were"));
-        if certs_valid > 0 {
-            weprintln!("  {} {} linted.",
-                       certs_valid,
-                       pl(certs_valid,
-                          "certificate was", "certificates were"));
-            err!(certs_with_issues,
-                 "  {} of the {} certificates ({}%) \
-                  {} at least one issue.",
-                 certs_with_issues,
-                 certs_valid + certs_invalid,
-                 certs_with_issues * 100 / (certs_valid + certs_invalid),
-                 pl(certs_with_issues, "has", "have"));
-
-            weprintln!("{} of the linted certificates {} revoked.",
-                       certs_revoked,
-                       pl(certs_revoked, "was", "were"));
-            if sq.verbose() || certs_revoked > 0 {
-                err!(certs_with_inadequota_revocations,
-                    "  {} of the {} certificates has revocation certificates \
-                    that are weaker than the certificate and should be \
-                    recreated.",
-                    certs_with_inadequota_revocations,
-                    certs_revoked);
+fn print_lint_stats(stats: LintStats, certs_with_issues: usize,
+                    verbosity: Verbosity, fix: bool)
+    -> Result<()>
+{
+    let pl = |n, singular, plural| { if n == 1 { singular } else { plural } };
+    let tab_width = 2;
+    macro_rules! issue {
+        ($indent:expr, $n:expr, $($arg:tt)*) => {{
+            eprint!("{:width$}", "", width = tab_width * $indent);
+            if $n > 0 {
+                color_write!(Color::Red, "× ")
+            } else {
+                color_write!(Color::Green, "✓ ")
             }
+            weprintln!($($arg)*);
+        }};
+    }
+    macro_rules! stat {
+        ($indent:expr, $($arg:tt)*) => {{
+            eprint!("{:width$}• ", "", width = tab_width * $indent);
+            weprintln!($($arg)*);
+        }}
+    }
+    eprintln!();
+    stat!(0, "Examined {} {}",
+        stats.certs_valid + stats.certs_invalid,
+        pl(stats.certs_valid + stats.certs_invalid,
+            "certificate", "certificates"));
+    issue!(1, stats.certs_invalid,
+        "Invalid: {} ",
+        stats.certs_invalid);
+    if stats.certs_valid > 0 {
+        stat!(1, "Linted: {}", stats.certs_valid);
+        issue!(1, certs_with_issues,
+            "With at least one issue: {} / {} certificates ({}%)",
+            certs_with_issues,
+            stats.certs_valid + stats.certs_invalid,
+            certs_with_issues * 100 / (stats.certs_valid + stats.certs_invalid));
 
-            weprintln!("{} of the linted certificates {} expired.",
-                       certs_expired,
-                       pl(certs_expired, "was", "were"));
+        stat!(1, "Revoked {}: {} ", pl(stats.certs_revoked, "certificate", "certificates"), stats.certs_revoked);
+        if verbosity.verbose() || stats.certs_revoked > 0 {
+            issue!(2, stats.certs_with_inadequota_revocations,
+                "{} with revocation certificates \
+                weaker than the certificate (should be \
+                recreated).",
+                stats.certs_with_inadequota_revocations);
+        }
 
-            weprintln!("{} of the non-revoked linted {} at least one non-revoked User ID.",
-                       certs_sp_sha1_userids,
-                       pl(certs_sp_sha1_userids,
-                          "certificate has", "certificates have"));
-            if sq.verbose() || certs_sp_sha1_userids > 0 {
-                err!(certs_with_a_sha1_protected_userid,
-                    "  {} {} at least one User ID protected by SHA-1.",
-                    certs_with_a_sha1_protected_userid,
-                    pl(certs_with_a_sha1_protected_userid, "has", "have"));
-                err!(certs_with_only_sha1_protected_userids,
-                    "  {} {} all User IDs protected by SHA-1.",
-                    certs_with_only_sha1_protected_userids,
-                    pl(certs_with_only_sha1_protected_userids,
-                        "has", "have"));
-            }
+        stat!(1, "Expired: {}", stats.certs_expired);
+        stat!(1, "Of the non-revoked linted certificates:");
+        stat!(2, "{} {} at least one non-revoked User ID.",
+            stats.certs_sp_sha1_userids,
+            pl(stats.certs_sp_sha1_userids,
+                "has", "have"));
+        if verbosity.verbose() || stats.certs_sp_sha1_userids > 0 {
+            issue!(2, stats.certs_with_a_sha1_protected_userid,
+                "{} {} at least one User ID protected by SHA-1.",
+                stats.certs_with_a_sha1_protected_userid,
+                pl(stats.certs_with_a_sha1_protected_userid, "has", "have"));
+            issue!(2, stats.certs_with_only_sha1_protected_userids,
+                "{} {} all User IDs protected by SHA-1.",
+                stats.certs_with_only_sha1_protected_userids,
+                pl(stats.certs_with_only_sha1_protected_userids,
+                    "has", "have"));
+        }
 
-            weprintln!("{} of the non-revoked linted certificates {} at least one \
-                        non-revoked, live subkey:",
-                       certs_with_subkeys,
-                       pl(certs_with_subkeys,
-                          "has", "have"));
-            if sq.verbose() || certs_with_subkeys > 0 {
-                err!(certs_with_a_sha1_protected_binding_sig,
-                    "  {} {} at least one non-revoked, live subkey with \
-                    a binding signature that uses SHA-1.",
-                    certs_with_a_sha1_protected_binding_sig,
-                    pl(certs_with_a_sha1_protected_binding_sig,
-                        "has", "have"));
-            }
+        stat!(2, "{} {} at least one non-revoked, live subkey:",
+            stats.certs_with_subkeys,
+            pl(stats.certs_with_subkeys,
+                "has", "have"));
+        if verbosity.verbose() || stats.certs_with_subkeys > 0 {
+            issue!(3, stats.certs_with_a_sha1_protected_binding_sig,
+                "{} {} with \
+                a binding signature that uses SHA-1.",
+                stats.certs_with_a_sha1_protected_binding_sig,
+                pl(stats.certs_with_a_sha1_protected_binding_sig,
+                    "has subkey", "have subkeys"));
+        }
 
-            weprintln!("{} of the non-revoked linted certificates {} at least one non-revoked, live, \
-                        signing-capable subkey.",
-                       certs_with_signing_subkeys,
-                       pl(certs_with_signing_subkeys,
-                          "has", "have"));
-            if sq.verbose() || certs_with_signing_subkeys > 0 {
-                err!(certs_with_sha1_protected_backsig,
-                    "  {} {} at least one non-revoked, live, signing-capable subkey \
-                    with a strong binding signature, but a backsig \
-                    that uses SHA-1.",
-                    certs_with_sha1_protected_backsig,
-                    pl(certs_with_sha1_protected_backsig,
-                        "certificate has", "certificates have"));
-            }
+        stat!(3, "{} {} at least one signing-capable subkey:",
+            stats.certs_with_signing_subkeys,
+            pl(stats.certs_with_signing_subkeys,
+                "has", "have"));
+        if verbosity.verbose() || stats.certs_with_signing_subkeys > 0 {
+            issue!(4, stats.certs_with_sha1_protected_backsig,
+                "{} with a strong binding signature, but a backsig \
+                that uses SHA-1.",
+                stats.certs_with_sha1_protected_backsig);
         }
     }
 
-    if args.fix {
-        if unfixed_issue > 0 {
-            if ! sq.quiet() {
-                err!(unfixed_issue,
-                     "Failed to fix {} {}.",
-                     unfixed_issue,
-                     pl(unfixed_issue, "issue", "issues"));
+    if fix {
+        if stats.unfixed_issue > 0 {
+            if ! verbosity.quiet() {
+                issue!(1, stats.unfixed_issue,
+                    "Failed to fix {} {}.",
+                    stats.unfixed_issue,
+                    pl(stats.unfixed_issue, "issue", "issues"));
             }
             return Err(anyhow::anyhow!(
                 "Failed to fix {} {}",
-                unfixed_issue,
-                pl(unfixed_issue, "issue", "issues")));
+                stats.unfixed_issue,
+                pl(stats.unfixed_issue, "issue", "issues")));
         }
     } else if certs_with_issues > 0 {
         return Err(anyhow::anyhow!("{} {} have at least one issue",
-                                   certs_with_issues,
-                                   pl(certs_with_issues,
-                                      "certificate", "certificates")));
+            certs_with_issues,
+            pl(certs_with_issues,
+                "certificate", "certificates")));
     }
 
     Ok(())
