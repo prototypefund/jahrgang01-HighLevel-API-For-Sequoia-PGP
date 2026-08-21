@@ -1,7 +1,11 @@
+use std::path::Path;
 use std::time;
 
 use sequoia::openpgp;
 use openpgp::Cert;
+use openpgp::packet::Signature;
+use openpgp::Packet;
+use openpgp::PacketPile;
 use openpgp::Result;
 use openpgp::crypto::mpi::PublicKey;
 use openpgp::parse::Parse;
@@ -414,4 +418,114 @@ default_disposition = \"never\"
     sq.run(cmd, Some(true));
 
     Ok(())
+}
+
+#[test]
+fn sq_key_generate_primary_can_sign() -> Result<()> {
+    let sq = common::Sq::new();
+
+    let certification = KeyFlags::empty().set_certification();
+    let certification_signing
+        = KeyFlags::empty().set_certification().set_signing();
+
+    // By default, the primary key can only certify.
+    let (cert, _, _) = sq.key_generate(&[], NO_USERIDS);
+    let vc = cert.with_policy(NULL_POLICY, None).expect("valid cert");
+    assert_eq!(vc.primary_key().key_flags(), Some(certification.clone()));
+
+    // --primary-cannot-sign is the default, and says so explicitly.
+    let (cert, _, _) = sq.key_generate(&["--primary-cannot-sign"], NO_USERIDS);
+    let vc = cert.with_policy(NULL_POLICY, None).expect("valid cert");
+    assert_eq!(vc.primary_key().key_flags(), Some(certification.clone()));
+
+    // --primary-can-sign adds the signing flag to the primary key.  It
+    // requires --cannot-sign, so there is no signing subkey, but the
+    // other default subkeys are untouched.
+    let (cert, _, _) = sq.key_generate(
+        &["--primary-can-sign", "--cannot-sign"], NO_USERIDS);
+    let vc = cert.with_policy(NULL_POLICY, None).expect("valid cert");
+    assert_eq!(vc.primary_key().key_flags(),
+               Some(certification_signing.clone()));
+    assert_eq!(vc.keys().subkeys().count(), 2);
+    assert!(! vc.keys().subkeys().any(|ka| {
+        ka.key_flags().map(|kf| kf.for_signing()).unwrap_or(false)
+    }));
+
+    // A certifying and signing primary key, and no subkeys at all:
+    // the shape a certificate needs when something has to verify a
+    // signature made by the primary key itself.
+    let cert_file = sq.scratch_file("alice-cert");
+    let rev_file = sq.scratch_file("alice-rev");
+    let mut cmd = sq.command();
+    cmd.args(["key", "generate", "--own-key", "--without-password",
+              "--primary-can-sign", "--cannot-sign",
+              "--cannot-authenticate", "--cannot-encrypt",
+              "--expiration", "never"]);
+    UserIDArg::UserID("Alice <alice@example.org>").as_arg(&mut cmd);
+    cmd.arg("--output").arg(&cert_file);
+    cmd.arg("--rev-cert").arg(&rev_file);
+    let output = sq.run(cmd, true);
+
+    // Generating such a key warns that the certification key is now
+    // used online.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("`--primary-can-sign`"),
+            "expected a hint about --primary-can-sign, got:\n{}", stderr);
+
+    let cert = Cert::from_file(&cert_file).expect("can parse certificate");
+    let vc = cert.with_policy(NULL_POLICY, None).expect("valid cert");
+    assert_eq!(vc.primary_key().key_flags(),
+               Some(certification_signing.clone()));
+    assert_eq!(vc.keys().subkeys().count(), 0);
+    assert!(vc.primary_key().key_expiration_time().is_none());
+
+    // Such a key really can sign, the signature verifies, and it is
+    // the primary key that made it.
+    let msg_file = sq.scratch_file("msg");
+    std::fs::write(&msg_file, "hello")?;
+    let sig_file = sq.scratch_file("msg.sig");
+    sq.sign(&cert_file, None, msg_file.as_path(), sig_file.as_path());
+    sq.verify(&["--signer-file", &cert_file.display().to_string()],
+              common::Verify::Message, &sig_file, None);
+
+    // Check cryptographically that the primary key signed.
+    let sigs = signatures(&sig_file);
+    assert_eq!(sigs.len(), 1);
+    sigs[0].verify_message(vc.primary_key().key(), "hello")
+        .expect("the primary key made the signature");
+
+    // The interaction rules; see --primary-can-sign's long_help.
+    for (args, expected) in [
+        (&["--primary-can-sign"][..],
+         "required arguments were not provided:\n  --cannot-sign"),
+        (&["--primary-can-sign", "--can-sign"][..],
+         "cannot be used with '--can-sign'"),
+        (&["--primary-can-sign", "--primary-cannot-sign"][..],
+         "cannot be used with '--primary-cannot-sign'"),
+    ] {
+        let mut cmd = sq.command();
+        cmd.args(["key", "generate", "--own-key", "--no-userids",
+                  "--without-password"]);
+        cmd.args(args);
+        let output = sq.run(cmd, false);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected),
+                "`sq key generate {}`: expected {:?} in stderr, got:\n{}",
+                args.join(" "), expected, stderr);
+    }
+
+    Ok(())
+}
+
+/// Returns the signatures in `file`.
+fn signatures(file: &Path) -> Vec<Signature> {
+    PacketPile::from_file(file).expect("can parse signature")
+        .descendants()
+        .filter_map(|p| if let Packet::Signature(sig) = p {
+            Some(sig.clone())
+        } else {
+            None
+        })
+        .collect()
 }

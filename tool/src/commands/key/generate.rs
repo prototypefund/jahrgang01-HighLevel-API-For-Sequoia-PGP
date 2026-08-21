@@ -72,6 +72,7 @@ pub fn generate(
     }
 
     let own_key = command.own_key;
+    let primary_can_sign = command.primary_can_sign;
     let on_keystore = output.is_none();
 
     let mut builder = sq.sequoia.key_generate()
@@ -82,6 +83,7 @@ pub fn generate(
         .password_policy(password_policy)
         .expiration(command.expiration.value())
         .own_key(own_key)
+        .primary_can_sign(primary_can_sign)
         .can_sign(! command.cannot_sign)
         .can_authenticate(! command.cannot_authenticate)
         .can_encrypt(
@@ -129,6 +131,18 @@ pub fn generate(
             weprintln!("This is probably a bug in sq, please report it to \
                         https://gitlab.com/sequoia-pgp/sequoia-sq/-/issues/new .");
         }
+    }
+
+    // Signing with the primary key is discouraged; say why.
+    if primary_can_sign {
+        sq.hint(format_args!("Because you supplied the \
+                              `--primary-can-sign` flag, the primary \
+                              key is signing-capable, and `sq` will \
+                              prefer it for signing operations.  The key \
+                              that certifies your user IDs is therefore \
+                              also used online.  If it is compromised, \
+                              you have to revoke the whole certificate, \
+                              not just a subkey."));
     }
 
     // If we are writing to key store, provide some guidance.

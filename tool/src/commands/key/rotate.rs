@@ -133,10 +133,6 @@ pub fn dispatch(
     let _profile = sq.config().resolve_key_generate_profile(
         &command.profile, command.profile_source);
 
-    // Primary key capabilities.
-    builder = builder.set_primary_key_flags(
-        key_flags_template.clone().set_certification());
-
     // Get everything the old certificate could do.
     let mut old_cert_key_flags = KeyFlags::certification();
     for ka in old_vc.keys() {
@@ -146,6 +142,17 @@ pub fn dispatch(
             old_cert_key_flags = &old_cert_key_flags | &kf
         }
     }
+
+    // Primary key capabilities.  Unlike the capabilities below, this
+    // does not default to what the old certificate did: if the old
+    // primary key was signing-capable, that capability moves to a
+    // subkey below.
+    let primary_can_sign = command.primary_can_sign;
+
+    builder = builder.set_primary_key_flags(
+        key_flags_template.clone()
+            .set_certification()
+            .set_signing_to(primary_can_sign));
 
     // Signing Capability
     match (command.can_sign, command.cannot_sign) {
@@ -640,6 +647,18 @@ pub fn dispatch(
                       "This is probably a bug in sq, please report it to \
                        https://gitlab.com/sequoia-pgp/sequoia-sq/-/issues/new .");
         }
+    }
+
+    // Signing with the primary key is discouraged; say why.
+    if primary_can_sign {
+        sq.hint(format_args!("Because you supplied the \
+                              `--primary-can-sign` flag, the new \
+                              primary key is signing-capable, and `sq` \
+                              will prefer it for signing operations.  \
+                              The key that certifies your user IDs is \
+                              therefore also used online.  If it is \
+                              compromised, you have to revoke the whole \
+                              certificate, not just a subkey."));
     }
 
     // If we are writing to key store, provide some guidance.

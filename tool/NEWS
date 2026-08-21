@@ -26,6 +26,18 @@
      generate --signing-algorithm` to specify the precise algorithm
      that `sq key generate` will use for encryption-capable keys and
      signing-capable keys, respectively.
+   - `sq key generate --primary-can-sign` marks the primary key as
+     signing-capable, in addition to being certification-capable.
+     This is for the occasional certificate that has to sign data with
+     its primary key, and has no signing subkey.  It requires
+     `--cannot-sign`: `sq` signs with a certificate's first usable
+     signing-capable key, so a signing subkey would only be used if the
+     primary key were unusable.  Using this is discouraged; see `sq key
+     generate --help`.  `--primary-cannot-sign` spells out the default.
+   - `sq key rotate --primary-can-sign` does the same when rotating a
+     certificate, and is discouraged for the same reason.  Note that
+     the default is unchanged: without the argument, a signing-capable
+     primary key's signing capability is still moved to a subkey.
 ** Notable fixes
    - `sq download` no longer freezes if some of the passed URLs return a
      '404 - not found' error when trying to fetch them.
