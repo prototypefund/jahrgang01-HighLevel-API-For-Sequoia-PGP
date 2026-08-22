@@ -204,6 +204,7 @@ pub use sequoia_cert_store as cert_store;
 pub use sequoia_directories as directories;
 pub use sequoia_keystore as key_store;
 pub use sequoia_ipc as ipc;
+#[cfg(feature = "net")]
 pub use sequoia_net as net;
 pub use sequoia_openpgp as openpgp;
 pub use sequoia_policy_config as policy_config;
@@ -233,6 +234,7 @@ pub mod decrypt;
 pub mod encrypt;
 pub mod inspect;
 pub mod key;
+#[cfg(feature = "net")]
 pub mod network;
 pub mod pki;
 pub mod provenance;
