@@ -37,6 +37,7 @@ pub fn dispatch(sq: Sq, command: Command) -> Result<()>
     };
 
     let prompt = password::Prompt::new(&sq, false);
+    let subkey_prompt = password::Prompt::new(&sq, false);
 
     let mut output_;
     let output = if let Some(output_path) = command.output {
@@ -58,5 +59,6 @@ pub fn dispatch(sq: Sq, command: Command) -> Result<()>
         .add(
             &cert,
             prompt,
+            subkey_prompt,
             output)
 }
